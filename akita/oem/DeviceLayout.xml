@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Data's partition GUID (Id) is akita's own: MainOS mounts Data by it, so every build must use the one the
+     phone's GPT has (ImageApp picks a new one otherwise). MainOS and EFIESP are protected partitions whose Id
+     ImageApp does not let us set; the BCD (oem/BCD) names the phone's. -->
 <DeviceLayout xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate">
   <Partitions>
     <Partition>
@@ -25,6 +28,7 @@
     </Partition>
     <Partition>
       <Name>Data</Name>
+      <Id>{8bb341a3-0d44-4a73-9f04-2aa3b1c2e26d}</Id>
       <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
       <UseAllSpace>true</UseAllSpace>
       <ByteAlignment>0x800000</ByteAlignment>

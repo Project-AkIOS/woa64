@@ -36,6 +36,26 @@ are split into PRDT entries of at most 4 KiB.
 Not yet supported: task management requests, query requests, power management, and re-initialising the link after a
 host error. The current firmware DSDT gives UFS0 storufs' Qualcomm ID instead, so this driver is not installed.
 
+## Partitions
+
+Windows needs three partitions on UFS LUN 0 (`sda`, 4096-byte sectors), which `ak --target woa64 flash` writes by
+name: `MainOS` (at least the FFU's MainOS, about 2 GiB), `Data` (the rest) and `EFIESP` (512 MiB, the ESP's type
+GUID and attributes). On akita they take the place of AkIOS' partitions after `userdata` (`ios_system` ...
+`ios_data`, and AkIOS' `esp`): **making them removes the ios target from the phone**. Entries 1-34 (Android, its
+`userdata`) and the bootloader LUNs are not touched. Done once, by hand:
+
+1. Back up: as root on the phone, read sda's first 6 and last 6 sectors (`dd ... bs=4096`) and keep the copies and a
+   full list of the partitions (`/sys/block/sda/sda*/{start,size,uevent}`) off the phone.
+2. `python3 ../tools/gpt-woa64.py PRIMARY.bin BACKUP_TAIL.bin OUT/`: checks the layout is the one it expects (CRCs,
+   primary = backup, only `ios_*`/`esp` past `userdata`), prints the old and new tables and writes the new sectors.
+   Read its output before going on.
+3. Write `primary-new.bin`'s sectors 1-5 and `backup-new.bin` (the last 5 sectors) back, reboot, and check the
+   partition list. A wrong GPT write can make the phone unbootable: keep the backups where fastboot or another
+   machine can reach them.
+
+`../tools/gpt-setguid.py` changes one entry's unique GUID the same way (MainOS' mount points name the Data volume by
+the GUID its FFU gave it).
+
 ## Building by hand
 
 Requirements (the versions akios is tested with):

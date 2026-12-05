@@ -94,7 +94,7 @@ for i in range(entNum):
     name = e[56:128].decode('utf-16-le').split('\0')[0]
     size = (last - first + 1) * sector
     used = [b for b in blkmap if first * sector <= b * blockSize < (last + 1) * sector]
-    print(f'{name:10s} lba {first}-{last} size {size // 1048576} MiB, blocks present {len(used)}')
+    print(f'{name:10s} lba {first}-{last} size {size // 1048576} MiB, blocks present {len(used)}, guid {uuid.UUID(bytes_le=e[16:32])}')
     if name in ('EFIESP', 'MainOS', 'Data', 'DPP'):
         top = max(used) + 1 if used else 0
         length = min(size, top * blockSize - first * sector) if used else 0
