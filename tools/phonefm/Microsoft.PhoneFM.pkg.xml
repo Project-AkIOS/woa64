@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="Microsoft" OwnerType="Microsoft" ReleaseType="Production" Component="PhoneFM" GroupingKey="BASE">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="MicrosoftPhoneFM.xml" DestinationDir="$(runtime.windows)\ImageUpdate\FeatureManifest\Microsoft"/>
+      </Files>
+    </OSComponent>
+  </Components>
+</Package>

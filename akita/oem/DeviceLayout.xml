@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<DeviceLayout xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate">
+  <Partitions>
+    <Partition>
+      <Name>EFIESP</Name>
+      <FileSystem>FAT</FileSystem>
+      <TotalSectors>131072</TotalSectors>
+      <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
+      <RequiredToFlash>true</RequiredToFlash>
+    </Partition>
+    <Partition>
+      <Name>DPP</Name>
+      <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
+      <TotalSectors>2560</TotalSectors>
+      <RequiredToFlash>true</RequiredToFlash>
+    </Partition>
+    <Partition>
+      <Name>MainOS</Name>
+      <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
+      <MinFreeSectors>60000</MinFreeSectors>
+      <ByteAlignment>0x800000</ByteAlignment>
+      <ClusterSize>0x1000</ClusterSize>
+      <FileSystem>NTFS</FileSystem>
+      <AttachDriveLetter>false</AttachDriveLetter>
+    </Partition>
+    <Partition>
+      <Name>Data</Name>
+      <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
+      <UseAllSpace>true</UseAllSpace>
+      <ByteAlignment>0x800000</ByteAlignment>
+      <ClusterSize>0x4000</ClusterSize>
+      <FileSystem>NTFS</FileSystem>
+    </Partition>
+  </Partitions>
+  <SectorSize>4096</SectorSize>
+  <ChunkSize>128</ChunkSize>
+</DeviceLayout>

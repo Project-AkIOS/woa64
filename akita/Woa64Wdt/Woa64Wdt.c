@@ -1,0 +1,161 @@
+/** @file
+  Woa64Wdt: keeps the Google Pixel 8a's (Tensor G3) APC watchdogs fed while Windows runs.
+
+  The bootloader leaves the two cluster watchdogs (CL0 at 0x10060000, CL1 at 0x10070000; Samsung S3C2410-style:
+  WTCON +0, WTDAT +4, WTCNT +8) counting with their reset output on, and nothing else in Windows knows them. This
+  driver reloads each armed one (WTCON enable and reset bits both set) from a 1 s periodic timer DPC: WTCNT = WTDAT.
+  The watchdogs keep their meaning: if the kernel stops running DPCs -- a hang with interrupts off, or a bugcheck --
+  the kicks stop and the watchdog restarts the phone, which keeps the console/pmsg logs in pstore for Android.
+
+  A plain (non-PnP) boot-start service: the registers are fixed, and loading this early also covers boots that stop
+  before PnP starts devices. Optional Parameters value MonitorHandoff (DWORD, default 0): when 1, after the first kick
+  the driver tells the bring-up EL2 monitor (HVC #0x4159) that it has taken over, so the monitor stops its own kicks.
+  Never set it without that monitor: HVC is undefined at EL1 when nothing runs at EL2.
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <ntddk.h>
+
+#define WDT_COUNT       2
+#define WDT_SIZE        0x1000
+#define WTCON           0x0
+#define WTDAT           0x4
+#define WTCNT           0x8
+#define WTCON_ENABLE    (1u << 5)
+#define WTCON_RESET     (1u << 0)
+#define KICK_PERIOD_MS  1000
+
+static const ULONGLONG  gWdtBase[WDT_COUNT] = { 0x10060000ULL, 0x10070000ULL };   // CL0, CL1
+
+static volatile UCHAR  *gWdt[WDT_COUNT];
+static KTIMER          gTimer;
+static KDPC            gDpc;
+static BOOLEAN         gHandoff;
+static BOOLEAN         gHandedOff;
+
+DRIVER_INITIALIZE       DriverEntry;
+KDEFERRED_ROUTINE       Woa64WdtKick;
+
+extern void Woa64WdtHvcHandoff (ULONG Armed);    // Woa64WdtHvc.asm: hvc #0x4159 with x0 = bitmap of armed watchdogs
+
+static ULONG
+KickAll (
+  VOID
+  )
+{
+  ULONG  Armed = 0;
+  ULONG  Index;
+
+  for (Index = 0; Index < WDT_COUNT; Index++) {
+    ULONG  Con;
+
+    if (gWdt[Index] == NULL) {
+      continue;
+    }
+
+    Con = READ_REGISTER_ULONG ((volatile ULONG *)(gWdt[Index] + WTCON));
+    if ((Con & (WTCON_ENABLE | WTCON_RESET)) == (WTCON_ENABLE | WTCON_RESET)) {
+      WRITE_REGISTER_ULONG ((volatile ULONG *)(gWdt[Index] + WTCNT),
+                            READ_REGISTER_ULONG ((volatile ULONG *)(gWdt[Index] + WTDAT)));
+      Armed |= 1u << Index;
+    }
+  }
+
+  return Armed;
+}
+
+_Use_decl_annotations_
+VOID
+Woa64WdtKick (
+  PKDPC  Dpc,
+  PVOID  Context,
+  PVOID  Arg1,
+  PVOID  Arg2
+  )
+{
+  ULONG  Armed;
+
+  UNREFERENCED_PARAMETER (Dpc);
+  UNREFERENCED_PARAMETER (Context);
+  UNREFERENCED_PARAMETER (Arg1);
+  UNREFERENCED_PARAMETER (Arg2);
+
+  Armed = KickAll ();
+  if (gHandoff && !gHandedOff) {
+    gHandedOff = TRUE;
+    Woa64WdtHvcHandoff (Armed);
+  }
+}
+
+static BOOLEAN
+ReadHandoff (
+  PUNICODE_STRING  RegistryPath
+  )
+{
+  OBJECT_ATTRIBUTES               Oa;
+  UNICODE_STRING                  Name;
+  HANDLE                          Service;
+  HANDLE                          Params;
+  UCHAR                           Buffer[sizeof (KEY_VALUE_PARTIAL_INFORMATION) + sizeof (ULONG)];
+  PKEY_VALUE_PARTIAL_INFORMATION  Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+  ULONG                           Length;
+  BOOLEAN                         Value = FALSE;
+
+  InitializeObjectAttributes (&Oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+  if (!NT_SUCCESS (ZwOpenKey (&Service, KEY_READ, &Oa))) {
+    return FALSE;
+  }
+
+  RtlInitUnicodeString (&Name, L"Parameters");
+  InitializeObjectAttributes (&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, Service, NULL);
+  if (NT_SUCCESS (ZwOpenKey (&Params, KEY_READ, &Oa))) {
+    RtlInitUnicodeString (&Name, L"MonitorHandoff");
+    if (NT_SUCCESS (ZwQueryValueKey (Params, &Name, KeyValuePartialInformation, Info, sizeof (Buffer), &Length)) &&
+        (Info->Type == REG_DWORD) && (Info->DataLength == sizeof (ULONG)))
+    {
+      Value = (*(ULONG *)Info->Data != 0);
+    }
+
+    ZwClose (Params);
+  }
+
+  ZwClose (Service);
+  return Value;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+DriverEntry (
+  PDRIVER_OBJECT   DriverObject,
+  PUNICODE_STRING  RegistryPath
+  )
+{
+  LARGE_INTEGER     Due;
+  PHYSICAL_ADDRESS  Pa;
+  ULONG             Index;
+  ULONG             Mapped = 0;
+
+  UNREFERENCED_PARAMETER (DriverObject);       // no unload: the watchdogs need feeding for as long as Windows runs
+
+  for (Index = 0; Index < WDT_COUNT; Index++) {
+    Pa.QuadPart  = (LONGLONG)gWdtBase[Index];
+    gWdt[Index] = (volatile UCHAR *)MmMapIoSpace (Pa, WDT_SIZE, MmNonCached);
+    if (gWdt[Index] != NULL) {
+      Mapped++;
+    }
+  }
+
+  if (Mapped == 0) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  gHandoff = ReadHandoff (RegistryPath);
+  KickAll ();                                    // at once: the boot may have used most of the period already
+
+  KeInitializeDpc (&gDpc, Woa64WdtKick, NULL);
+  KeInitializeTimerEx (&gTimer, NotificationTimer);
+  Due.QuadPart = -(LONGLONG)KICK_PERIOD_MS * 10000;
+  KeSetTimerEx (&gTimer, Due, KICK_PERIOD_MS, &gDpc);
+  return STATUS_SUCCESS;
+}

@@ -1,0 +1,58 @@
+;
+; Woa64Ufs: UFS host controller of the Google Pixel 8a (Tensor G3)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Ufs.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Ufs.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Ufs.DeviceDesc% = Woa64Ufs_Inst, ACPI\AKWP0001
+
+[Woa64Ufs_Inst]
+CopyFiles = Woa64Ufs_Files
+
+[Woa64Ufs_Files]
+Woa64Ufs.sys
+
+[Woa64Ufs_Inst.Services]
+AddService = Woa64Ufs, 0x00000002, Woa64Ufs_Service
+
+[Woa64Ufs_Service]
+DisplayName    = %Woa64Ufs.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 0                  ; SERVICE_BOOT_START
+ErrorControl   = 3                  ; SERVICE_ERROR_CRITICAL
+ServiceBinary  = %12%\Woa64Ufs.sys
+LoadOrderGroup = SCSI Miniport
+AddReg         = Woa64Ufs_Parameters
+
+[Woa64Ufs_Parameters]
+HKR, "Parameters\PnpInterface", "0", %REG_DWORD%, 0x00000001   ; Internal
+HKR, "Parameters", "BusType", %REG_DWORD%, 0x00000013          ; BusTypeUfs
+
+[Strings]
+Provider             = "Akita WoA"
+Manufacturer         = "Google"
+DiskName             = "Woa64Ufs installation disk"
+Woa64Ufs.DeviceDesc  = "UFS host controller (Tensor G3)"
+Woa64Ufs.SvcDesc     = "Tensor G3 UFS host controller"
+REG_DWORD            = 0x00010001

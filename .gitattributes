@@ -1,0 +1,7 @@
+# Windows build inputs keep CRLF in every checkout (akios checks this repository out under Linux)
+*.inf     text eol=crlf
+*.vcxproj text eol=crlf
+*.asm     text eol=crlf
+*.ps1     text eol=crlf
+*.pkg.xml text eol=crlf
+BCD       binary

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- akita's feature manifest (FeatureMerger's input). @PKGS@ is the directory the OEM packages are built into; ak fills
+     it in. FeatureMerger (+ConvertToCBS) turns this into the merged FM that OEMInput.xml lists. -->
+<FeatureManifest xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate" Revision="1" SchemaVersion="1.1" ReleaseType="Production" OwnerType="OEM" OwnerName="AkiWP">
+  <BasePackages>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Wdt.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Display.spkg"/>
+  </BasePackages>
+  <DeviceLayoutPackages>
+    <PackageFile SOC="TENSOR_G3" Path="@PKGS@" Name="AkiWP.akita.DeviceLayout.spkg"/>
+  </DeviceLayoutPackages>
+  <OEMDevicePlatformPackages>
+    <PackageFile Device="akita" Path="@PKGS@" Name="AkiWP.akita.OEMDevicePlatform.spkg"/>
+  </OEMDevicePlatformPackages>
+</FeatureManifest>

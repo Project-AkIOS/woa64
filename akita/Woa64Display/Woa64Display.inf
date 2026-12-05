@@ -1,0 +1,59 @@
+;
+; Woa64Display: boot framebuffer display-only driver for the Google Pixel 8a (Tensor G3)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Display.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Display.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Display.DeviceDesc% = Woa64Display_Inst, ACPI\AKWP0003
+
+[Woa64Display_Inst]
+FeatureScore = F9
+CopyFiles = Woa64Display_Files
+
+[Woa64Display_Files]
+Woa64Display.sys
+
+[Woa64Display_Inst.Services]
+AddService = Woa64Display, 0x00000002, Woa64Display_Service
+
+[Woa64Display_Service]
+DisplayName    = %Woa64Display.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\Woa64Display.sys
+LoadOrderGroup = Video
+AddReg         = Woa64Display_Parameters
+
+; bring-up: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor
+[Woa64Display_Parameters]
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+
+[Strings]
+Provider                = "Akita WoA"
+Manufacturer            = "Google"
+DiskName                = "Woa64Display installation disk"
+Woa64Display.DeviceDesc = "Display (Tensor G3 boot framebuffer)"
+Woa64Display.SvcDesc    = "Tensor G3 boot framebuffer display"
+REG_DWORD               = 0x00010001
