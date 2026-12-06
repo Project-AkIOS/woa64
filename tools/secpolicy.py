@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""secpolicy.py dsm KIT OEMINPUT OUT FM...
+"""secpolicy.py dsm KIT OEMINPUT OUT FM... [--guest FM...]
 secpolicy.py pkg OUT PKGXML
 
 The 14901 kit's packages carry their security policy as plain files, \\Windows\\Packages\\PolicyFiles\\*.policy.xml (the
@@ -14,9 +14,15 @@ that lists the policy file as SecurityPolicy, and the file) for ConvertDSM, whic
 KIT is the adaptation kit, OEMINPUT the image's OEMInput.xml (its features pick the kit packages), FM... the Microsoft
 feature manifests the image uses. One package per policy file: the converter refuses a rule that two files of one
 package both state, and the kit's files do repeat a few.
+The FMs after --guest are the kit's own, with the ARM32 guest packages (*.guest.cab) the image is built without:
+the policy files of those guest packages are taken as well. They are not about ARM32 code: they define capabilities
+that ARM64 applications hold and ask for (ID_CAP_INTERNET_EXPLORER_HKCU_WRITE: without it the setup experience may
+not write the user's AcceptLanguage and stops at its language page). Only their policy files; what their manifests
+write is not in the image and does not count as the kit's own.
 
 pkg: the provisioning metadata out of the converted manifests as one ordinary OEM package source, PKGXML: the values
-under HKLM\\SOFTWARE\\Microsoft\\SecurityManager and each service's ObjectName. Only those: the converted packages
+under HKLM\\SOFTWARE\\Microsoft\\SecurityManager and each service's ObjectName, ServiceSidType and
+RequiredPrivileges. Only those: the converted packages
 themselves cannot go into the image, they set the security of thousands of keys and directories that the kit's
 packages already set (ImageApp: "owned twice or has its security set twice"). A list that several policy files add to
 (REG_MULTI_SZ) becomes the union; a value a kit package already writes is left to the kit.
@@ -57,6 +63,10 @@ import xml.etree.ElementTree as ET
 NS = '{http://schemas.microsoft.com/embedded/2004/10/ImageUpdate}'
 SM = 'hkey_local_machine\\software\\microsoft\\securitymanager'
 SVC = 'hkey_local_machine\\system\\currentcontrolset\\services\\'
+# what the policy states under a service's own key: the account it runs as, that its token carries the service's SID
+# (the policy's access control lists name that SID: without ServiceSidType a service may not even read its own
+# keys, PhoneSvc, telrepsvc and SirepSvc stop with access denied), and the privileges it keeps
+SVCVALUES = ('ObjectName', 'ServiceSidType', 'RequiredPrivileges')
 
 
 def image_cabs(kit, oeminput, fms):
@@ -98,34 +108,43 @@ def entry(ftype, dev, cab, size):
 
 
 def registry_values(manifest):
-    """(key, name, type, value) of the SecurityManager values and the services' ObjectName in one manifest"""
+    """(key, name, type, value) of the SecurityManager values and the services' own policy values (SVCVALUES) in one
+    manifest"""
     t = open(manifest, encoding='utf-8', errors='replace').read()
     if 'ecurityManager' not in t and 'ObjectName' not in t:
         return
     for km in re.finditer(r'<registryKey keyName="([^"]*)"[^>]*>(.*?)</registryKey>', t, re.S):
         key = html.unescape(km.group(1))
+        # (the kit's packages write some services' values under ControlSet001: the same key)
+        key = re.sub(r'(?i)^(HKEY_LOCAL_MACHINE\\SYSTEM\\)ControlSet001\\', lambda m: m.group(1) + 'CurrentControlSet' + chr(92), key)
         lk = key.lower()
         if not (lk.startswith(SM) or lk.startswith(SVC)):
             continue
         for vm in re.finditer(r'<registryValue ([^>]*?)/>', km.group(2)):
             a = dict(re.findall(r'(\w+)="([^"]*)"', vm.group(1)))
             name = html.unescape(a.get('name', ''))
-            if (lk.startswith(SVC) and name != 'ObjectName') or name == 'offlineProvisioned':
+            if (lk.startswith(SVC) and name not in SVCVALUES) or name == 'offlineProvisioned':
                 continue                                # (offlineProvisioned: a marker for the image tools, no data)
             yield key, name, a.get('valueType', 'REG_SZ'), html.unescape(a.get('value', ''))
 
 
 def dsm(kit, oeminput, out, fms):
+    guestfms = []
+    if '--guest' in fms:
+        fms, guestfms = fms[:fms.index('--guest')], fms[fms.index('--guest') + 1:]
     device = ET.parse(oeminput).getroot().findtext(NS + 'Device').strip()
     os.makedirs(os.path.join(out, 'src'), exist_ok=True)
     os.makedirs(os.path.join(out, 'kit'), exist_ok=True)
     policies = {}                                       # policy file name -> bytes
     with tempfile.TemporaryDirectory() as t:
-        for n, cab in enumerate(image_cabs(kit, oeminput, fms)):
+        cabs = image_cabs(kit, oeminput, fms)
+        guest = [c for c in image_cabs(kit, oeminput, guestfms)
+                 if c not in cabs and re.search(r'\.guest.*\.cab$', c, re.I) and os.path.exists(c)] if guestfms else []
+        for n, cab in enumerate(cabs + guest):
             if not os.path.exists(cab):
                 sys.exit('secpolicy: the feature manifests name %s, which the kit does not have' % cab)
             d = os.path.join(t, str(n))
-            for pattern in ('*.policy.xml', '*.manifest'):
+            for pattern in ('*.policy.xml',) if cab in guest else ('*.policy.xml', '*.manifest'):
                 subprocess.run(['cabextract', '-q', '-d', d, '-F', pattern, cab], check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for r, _, fs in os.walk(d):
