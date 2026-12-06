@@ -31,6 +31,9 @@
       <Feature>RETAILDEMOCONTENT_NEUTRAL</Feature>
       <Feature>RETAILDEMOCONTENT_EN-US</Feature>
       <Feature>RELEASE_TEST</Feature>
+      <Feature>IMGFAKEMODEM</Feature>
+      <Feature>SOCPRODTEST_HSTI</Feature>
+      <Feature>STANDARD_FEATURE_1</Feature>
     </Microsoft>
   </Features>
 </OEMInput>
