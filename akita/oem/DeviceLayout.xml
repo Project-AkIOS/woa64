@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Data's partition GUID (Id) is akita's own: MainOS mounts Data by it, so every build must use the one the
-     phone's GPT has (ImageApp picks a new one otherwise). MainOS and EFIESP are protected partitions whose Id
-     ImageApp does not let us set; the BCD (oem/BCD) names the phone's. -->
+<!-- Data's and DPP's partition GUIDs (Id) are akita's own: MainOS mounts them by GUID (C:\Data, C:\DPP), so every
+     build must use the ones the phone's GPT has (ImageApp picks new ones otherwise). ImageApp wants DPP to be 8 MiB or
+     more; the phone's is the 251 sectors left after EFIESP, and ak makes that image itself (device.toml). MainOS and EFIESP are protected partitions whose Id ImageApp does
+     not let us set: the BCD (oem/BCD) names the phone's, and ak puts the phone's EFIESP GUID into MainOS'
+     C:\EFIESP mount point. -->
 <DeviceLayout xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate">
   <Partitions>
     <Partition>
@@ -13,6 +15,7 @@
     </Partition>
     <Partition>
       <Name>DPP</Name>
+      <Id>{d5f2a1c4-7b3e-4e86-9a0d-6c41b8e2f703}</Id>
       <Type>{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}</Type>
       <TotalSectors>2560</TotalSectors>
       <RequiredToFlash>true</RequiredToFlash>

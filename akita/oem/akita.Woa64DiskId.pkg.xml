@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64DiskId: boot-start disk filter (non-PnP, so files + service keys; it attaches itself to the disk
+     stacks) that reports the Windows 10 Mobile disk GUID for the disk holding MainOS. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64DiskId">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="Woa64DiskId\Woa64DiskId.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64DiskId">
+          <RegValue Name="Type" Value="00000001" Type="REG_DWORD"/>
+          <RegValue Name="Start" Value="00000000" Type="REG_DWORD"/>
+          <RegValue Name="ErrorControl" Value="00000001" Type="REG_DWORD"/>
+          <RegValue Name="Group" Value="Filter" Type="REG_SZ"/>
+          <RegValue Name="ImagePath" Value="System32\drivers\Woa64DiskId.sys" Type="REG_EXPAND_SZ"/>
+          <RegValue Name="DisplayName" Value="Windows 10 Mobile disk id filter" Type="REG_SZ"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>
