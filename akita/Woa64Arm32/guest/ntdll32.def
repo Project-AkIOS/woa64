@@ -14,3 +14,9 @@ EXPORTS
   RtlCreateUserThread
   RtlExitUserThread
   NtWaitForSingleObject
+  NtSuspendThread
+  NtResumeThread
+  NtGetContextThread
+  NtSetContextThread
+  NtTerminateThread
+  NtDelayExecution

@@ -32,6 +32,12 @@ __declspec(dllimport) NTSTATUS __stdcall RtlCreateUserThread(HANDLE, void *, uns
                                                              void *, HANDLE *, void *);
 __declspec(dllimport) void __stdcall RtlExitUserThread(NTSTATUS);
 __declspec(dllimport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE, unsigned char, long long *);
+__declspec(dllimport) NTSTATUS __stdcall NtSuspendThread(HANDLE, ULONG *);
+__declspec(dllimport) NTSTATUS __stdcall NtResumeThread(HANDLE, ULONG *);
+__declspec(dllimport) NTSTATUS __stdcall NtGetContextThread(HANDLE, void *);
+__declspec(dllimport) NTSTATUS __stdcall NtSetContextThread(HANDLE, void *);
+__declspec(dllimport) NTSTATUS __stdcall NtTerminateThread(HANDLE, NTSTATUS);
+__declspec(dllimport) NTSTATUS __stdcall NtDelayExecution(unsigned char, long long *);
 
 #define FILE_GENERIC_WRITE        0x120116
 #define SYNCHRONIZE               0x100000
@@ -102,6 +108,31 @@ __asm__(
 extern unsigned long long a32_faults(unsigned n);
 extern char a32_f0[], a32_f1[], a32_f2[], a32_f3[], a32_f4[], a32_f5[];
 
+/* a32_v8(out[11], in[6]): ARMv8 VFP / NEON instructions (as .inst.w: the guest is built for ARMv7) from FPSCR = 0;
+ * out = s6..s12, d18, FPSCR, MVFR2. Only caller-saved registers (d0-d7, d16-d31) are touched. */
+__asm__(
+    ".text\n\t.thumb\n\t.p2align 2\n\t.global a32_v8\n\t.thumb_func\n"
+    "a32_v8:\n\t"
+    "vmrs r12, fpscr\n\tmovs r2, #0\n\tvmsr fpscr, r2\n\t"
+    "vldmia r1, {s0-s5}\n\tvmov s9, r2\n\t"
+    ".inst.w 0xfeb83a40\n\t"                      /* vrinta.f32 s6, s0 */
+    ".inst.w 0xfefb3a60\n\t"                      /* vrintm.f32 s7, s1 */
+    ".inst.w 0xeeb24a41\n\t"                      /* vcvtb.f32.f16 s8, s2 */
+    ".inst.w 0xeef34a61\n\t"                      /* vcvtb.f16.f32 s9, s3 */
+    ".inst.w 0xfe825a22\n\t"                      /* vmaxnm.f32 s10, s4, s5 */
+    ".inst.w 0xfefc5ae0\n\t"                      /* vcvta.s32.f32 s11, s1 */
+    "vcmp.f32 s0, s5\n\tvmrs APSR_nzcv, fpscr\n\t"
+    ".inst.w 0xfe306a22\n\t"                      /* vselgt.f32 s12, s0, s5 */
+    "vmov.f64 d16, d0\n\t"
+    ".inst.w 0xfffa1420\n\t"                      /* vrintn.f32 d17, d16 */
+    ".inst.w 0xfff62620\n\t"                      /* vcvt.f16.f32 d18, q8 */
+    "vstmia r0, {s6-s12}\n\tvstr d18, [r0, #28]\n\t"
+    "vmrs r2, fpscr\n\tstr r2, [r0, #36]\n\t"
+    ".inst.w 0xeef52a10\n\t"                      /* vmrs r2, mvfr2 */
+    "str r2, [r0, #40]\n\t"
+    "vmsr fpscr, r12\n\tbx lr\n");
+extern void a32_v8(unsigned *out, const unsigned *in);
+
 typedef struct { ULONG Code, Flags; void *Record; void *Address; ULONG NumberParameters; ULONG Info[15]; } EXREC32;
 typedef struct { EXREC32 *Record; ULONG *Context; } EXPTRS32;  /* ARM CONTEXT as words: R0 = [1], Pc = [16] */
 static volatile ULONG vh_code, vh_addr, vh_info0, vh_info1, vh_count, vh_skip;
@@ -151,6 +182,25 @@ static NTSTATUS __stdcall thread_main(void *arg)
     thr_fp[i] = fdiv_bits(thr_num[i], 0x40400000u);
     RtlExitUserThread(0);
     return 0;
+}
+
+/* ---- suspend + Get/SetThreadContext from another thread. a32_spin(state) loops forever: r4 counts, is stored to
+ * state[0], then a 32-bit LDM and an ADD.W. The test suspends it, reads its context (PC must be in the loop, r4 must
+ * agree with state[0]), redirects it to spin_done and resumes it. If the interpreter finished a half-done
+ * instruction after the context was taken, it would overwrite the new PC and the spinner would never stop. */
+__asm__(
+    ".text\n\t.thumb\n\t.p2align 2\n\t.global a32_spin\n\t.thumb_func\n"
+    "a32_spin:\n\tmovs r4, #0\n"
+    ".global a32_spin_loop\na32_spin_loop:\n\t"
+    "adds r4, #1\n\tstr r4, [r0]\n\tldm.w r0, {r1, r2, r3}\n\tadd.w r5, r4, r1\n\tb a32_spin_loop\n"
+    ".global a32_spin_end\na32_spin_end:\n\tnop\n");
+extern char a32_spin[], a32_spin_loop[], a32_spin_end[];
+static volatile unsigned spin_state[4];
+
+static void __stdcall spin_done(volatile unsigned *s)
+{
+    s[1] = 0x5EED0A32u;
+    RtlExitUserThread(0);
 }
 
 static volatile unsigned vin[4] = { 1000000007u, 97u, 0x12345678u, 3u };
@@ -279,6 +329,55 @@ void __stdcall a32_main(void)
                               fp_ok;
         }
     }
+    /* Suspend a spinning thread, check and change its context, resume: 8 rounds, a new spinner each */
+    {
+        static ULONG ctx[0x1A0 / 4] __attribute__((aligned(8)));
+        unsigned good = 1, d = 0;
+        for (unsigned round = 0; good && round < 8; round++) {
+            HANDLE h = 0;
+            ULONG cid[2], cnt;
+            spin_state[0] = spin_state[1] = 0;
+            if (RtlCreateUserThread((HANDLE)-1, 0, 0, 0, 0, 0, (void *)a32_spin, (void *)spin_state, &h, cid) < 0) {
+                good = 0; d = 1; break;
+            }
+            for (int w = 0; w < 400 && spin_state[0] < 1000; w++) { long long t = -10000; NtDelayExecution(0, &t); }
+            unsigned started = spin_state[0] >= 1000;
+            NTSTATUS s1 = NtSuspendThread(h, &cnt);
+            for (unsigned i = 0; i < 0x1A0 / 4; i++) ctx[i] = 0;
+            ctx[0] = 0x00200003;                                   /* CONTEXT_ARM | CONTROL | INTEGER */
+            NTSTATUS s2 = NtGetContextThread(h, ctx);
+            ULONG pc = ctx[16] & ~1u, r4 = ctx[5], mem = spin_state[0];
+            unsigned pc_ok = pc >= ((ULONG)a32_spin_loop & ~1u) && pc < ((ULONG)a32_spin_end & ~1u);
+            unsigned r4_ok = r4 == mem || r4 == mem + 1;          /* before or after its str */
+            ctx[16] = (ULONG)spin_done | 1;                        /* Pc */
+            ctx[1] = (ULONG)spin_state;                            /* r0 */
+            NTSTATUS s3 = NtSetContextThread(h, ctx);
+            NtResumeThread(h, &cnt);
+            long long to = -30000000;                              /* 3 s */
+            NTSTATUS sw = NtWaitForSingleObject(h, 0, &to);
+            if (sw != 0) { NtTerminateThread(h, 1); NtWaitForSingleObject(h, 0, 0); }
+            NtClose(h);
+            unsigned done_ok = sw == 0 && spin_state[1] == 0x5EED0A32u;
+            if (!started || s1 < 0 || s2 < 0 || s3 < 0 || !pc_ok || !r4_ok || !done_ok) {
+                good = 0;
+                d = ((round + 1) << 8) | (started << 7) | ((s1 >= 0) << 6) | ((s2 >= 0) << 5) | ((s3 >= 0) << 4) |
+                    (pc_ok << 3) | (r4_ok << 2) | ((sw == 0) << 1) | done_ok;
+            }
+        }
+        if (good) ok |= 1024;
+        else { failed |= 1024; if (!diag) diag = 0x9000 | (d & 0xfff); }
+    }
+    /* ARMv8 VFP / NEON and half precision on the device's FPU (values from Unicorn ARMv8); diag = mismatch mask */
+    {
+        static const unsigned in[6] = { 0x40200000u, 0xc0200000u, 0x3c00c000u, 0x3eaaaaabu, 0x7fc00000u, 0x3f800000u };
+        static const unsigned want[11] = { 0x40400000u, 0xc0400000u, 0xc0000000u, 0x00003555u, 0x3f800000u,
+                                           0xfffffffdu, 0x40200000u, 0xc1004100u, 0xc0004000u, 0x20000010u, 0x43u };
+        unsigned out[11], bad = 0;
+        a32_v8(out, in);
+        for (unsigned i = 0; i < 11; i++) if (out[i] != want[i]) bad |= 1u << i;
+        if (!bad) ok |= 2048;
+        else { failed |= 2048; if (!diag) diag = 0xB000 | bad; }
+    }
 
     char text[256], *t = text;
     const char *hdr = "a32hello: ARM32 code ran on the software WoW64 backend\r\n";
@@ -300,6 +399,6 @@ void __stdcall a32_main(void)
     p = hex(p, ok); *p++ = L'-'; p = hex(p, failed); *p = 0;
     h = create(name);
     if (h) NtClose(h);
-    /* the exit code is what the monitor sees: 0x32, or 0xA | failed (10 bits) << 16 | diag (16 bits) */
-    NtTerminateProcess((HANDLE)-1, failed ? 0xA0000000u | ((failed & 0x3ff) << 16) | (diag & 0xffff) : 0x32);
+    /* the exit code is what the monitor sees: 0x32, or 0xA | failed (12 bits) << 16 | diag (16 bits) */
+    NtTerminateProcess((HANDLE)-1, failed ? 0xA0000000u | ((failed & 0xfff) << 16) | (diag & 0xffff) : 0x32);
 }
