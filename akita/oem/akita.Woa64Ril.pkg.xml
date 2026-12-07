@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Ril: the RIL driver RILAdaptationService.exe loads (a user-mode DLL) and the first RIL instance's
+     settings, which are the modem vendor's to provide. akita's modem has no driver: this one refuses every request.
+     Without a RIL driver the service, a critical process, stops the system. The device and queue values are those
+     of Microsoft's own modem drivers in the image (EMB.inf: MODEM\MSRIL under the MODEM\MUX multiplexer). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Ril">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="Woa64Ril\Woa64Ril.dll" DestinationDir="$(runtime.system32)"/>
+      </Files>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\RILAdaptation\Parameters\0000">
+          <RegValue Name="RILPath" Value="Woa64Ril.dll" Type="REG_SZ"/>
+          <RegValue Name="RILInitIndex" Value="00000000" Type="REG_DWORD"/>
+          <RegValue Name="MsrilDeviceId" Value="MODEM\MSRIL" Type="REG_SZ"/>
+          <RegValue Name="MsrilInstanceId" Value="0001" Type="REG_SZ"/>
+          <RegValue Name="QueueNumber" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>

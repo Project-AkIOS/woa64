@@ -6,6 +6,12 @@
  * display (DxgkCbAcquirePostDisplayOwnership) or, failing that, from the largest memory resource of ACPI\AKWP0003,
  * maps it write-combined and copies DWM's dirty rectangles into it. No interrupts, no hardware cursor, one source,
  * one internal panel target, one mode.
+ *
+ * The mode is not the panel's. Windows 10 Mobile's shell (UIXMobile.dll) lays out for a fixed list of screen sizes,
+ * each with its own asset DLLs, and the image has the assets of one: 1440 x 2560. On akita's 1080 x 2400 panel that
+ * layout does not fit (a quarter of it is off the right edge, the navigation bar below the bottom). So on a panel
+ * 1080 wide the desktop is 1440 x 2560 and what Windows draws is shown reduced 4:3, 1080 x 1920, in the middle of
+ * the panel with a black band of 240 lines above and below. Any other panel gets its own size, unscaled.
  */
 
 #include <ntddk.h>
@@ -16,6 +22,12 @@
 #define FB_DEFAULT_WIDTH  1080
 #define FB_DEFAULT_HEIGHT 2400
 #define FB_BPP            4
+
+/* the desktop of a panel SCALED_PANEL_WIDTH wide (4 desktop pixels on 3 panel pixels) */
+#define DESK_WIDTH         1440
+#define DESK_HEIGHT        2560
+#define SCALED_PANEL_WIDTH (DESK_WIDTH / 4 * 3)
+#define SCALED_HEIGHT      (DESK_HEIGHT / 4 * 3)
 
 /*
  * Bring-up tracing: with Parameters\MonitorTrace = 1 each step is reported to the EL2 monitor (HVC #0x415A), which
@@ -57,6 +69,11 @@ typedef struct _WOA64_DISPLAY {
     ULONG                 Width;
     ULONG                 Height;
     ULONG                 Pitch;
+    ULONG                 DeskWidth;      /* what Windows sees: the panel's size, or DESK_* when Scaled */
+    ULONG                 DeskHeight;
+    BOOLEAN               Scaled;
+    BOOLEAN               BandsCleared;
+    ULONG                 OffsetY;        /* first panel line of the scaled picture */
     SIZE_T                FbSize;
     PUCHAR                Fb;
     BOOLEAN               Started;
@@ -130,8 +147,8 @@ static NTSTATUS FindFramebufferResource(PWOA64_DISPLAY Dev)
 static VOID FillModeSignal(PWOA64_DISPLAY Dev, D3DKMDT_VIDEO_SIGNAL_INFO *Sig)
 {
     Sig->VideoStandard = D3DKMDT_VSS_OTHER;
-    Sig->TotalSize.cx = Dev->Width;
-    Sig->TotalSize.cy = Dev->Height;
+    Sig->TotalSize.cx = Dev->DeskWidth;
+    Sig->TotalSize.cy = Dev->DeskHeight;
     Sig->ActiveSize = Sig->TotalSize;
     /* as the KMDOD sample: the panel timing is not ours to know (the firmware set it up), so leave it unspecified.
        Target and monitor source modes must agree here or dxgkrnl finds no common mode and never commits a VidPn;
@@ -147,10 +164,10 @@ static VOID FillModeSignal(PWOA64_DISPLAY Dev, D3DKMDT_VIDEO_SIGNAL_INFO *Sig)
 static VOID FillSourceMode(PWOA64_DISPLAY Dev, D3DKMDT_VIDPN_SOURCE_MODE *Mode)
 {
     Mode->Type = D3DKMDT_RMT_GRAPHICS;
-    Mode->Format.Graphics.PrimSurfSize.cx = Dev->Width;
-    Mode->Format.Graphics.PrimSurfSize.cy = Dev->Height;
+    Mode->Format.Graphics.PrimSurfSize.cx = Dev->DeskWidth;
+    Mode->Format.Graphics.PrimSurfSize.cy = Dev->DeskHeight;
     Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Dev->Pitch;
+    Mode->Format.Graphics.Stride = Dev->Scaled ? Dev->DeskWidth * FB_BPP : Dev->Pitch;
     Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
     Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
     Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -171,6 +188,48 @@ static VOID FillFramebuffer(PWOA64_DISPLAY Dev, ULONG Value)
     KeMemoryBarrier();
 }
 
+/*
+ * One panel pixel of the reduced picture: the weighted mean of 2 x 2 desktop pixels (A B above C D), weights Wa:Wb
+ * across and Va:Vb down, each pair summing to 4. Red/blue and alpha/green are summed in 16-bit lanes (255 * 16 fits).
+ */
+static __forceinline ULONG Mix(ULONG A, ULONG B, ULONG C, ULONG D, ULONG Wa, ULONG Wb, ULONG Va, ULONG Vb)
+{
+    ULONG Rb = (((A & 0x00FF00FF) * Wa + (B & 0x00FF00FF) * Wb) * Va +
+                ((C & 0x00FF00FF) * Wa + (D & 0x00FF00FF) * Wb) * Vb) >> 4;
+    ULONG Ag = ((((A >> 8) & 0x00FF00FF) * Wa + ((B >> 8) & 0x00FF00FF) * Wb) * Va +
+                (((C >> 8) & 0x00FF00FF) * Wa + ((D >> 8) & 0x00FF00FF) * Wb) * Vb) >> 4;
+
+    return (Rb & 0x00FF00FF) | ((Ag & 0x00FF00FF) << 8);
+}
+
+/*
+ * Reduce one desktop rectangle 4:3 into the framebuffer. Each block of 4 x 4 desktop pixels becomes 3 x 3 panel
+ * pixels, each the area mean of the desktop pixels it covers: panel pixel j of a block (0, 1, 2) covers desktop
+ * pixels j and j + 1 with weights 3 - j and j + 1. The rectangle is widened to whole blocks.
+ */
+static VOID ScaleRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const RECT *R)
+{
+    LONG Left = max(R->left, 0) / 4, Top = max(R->top, 0) / 4;
+    LONG Right = (min(R->right, (LONG)Dev->DeskWidth) + 3) / 4, Bottom = (min(R->bottom, (LONG)Dev->DeskHeight) + 3) / 4;
+    LONG By, Bx;
+    ULONG j;
+
+    for (By = Top; By < Bottom; By++) {
+        for (j = 0; j < 3; j++) {
+            const ULONG *S0 = (const ULONG *)(Src + (SSIZE_T)(By * 4 + (LONG)j) * SrcPitch) + Left * 4;
+            const ULONG *S1 = (const ULONG *)((const UCHAR *)S0 + SrcPitch);
+            ULONG *Dst = (ULONG *)(Dev->Fb + (SIZE_T)(Dev->OffsetY + (ULONG)By * 3 + j) * Dev->Pitch) + Left * 3;
+            ULONG Va = 3 - j, Vb = j + 1;
+
+            for (Bx = Left; Bx < Right; Bx++, S0 += 4, S1 += 4, Dst += 3) {
+                Dst[0] = Mix(S0[0], S0[1], S1[0], S1[1], 3, 1, Va, Vb);
+                Dst[1] = Mix(S0[1], S0[2], S1[1], S1[2], 2, 2, Va, Vb);
+                Dst[2] = Mix(S0[2], S0[3], S1[2], S1[3], 1, 3, Va, Vb);
+            }
+        }
+    }
+}
+
 /* Copy one rectangle (clipped to the panel) from a 32 bpp source image into the framebuffer. */
 static VOID CopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const RECT *R)
 {
@@ -178,6 +237,10 @@ static VOID CopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const 
     LONG Right = min(R->right, (LONG)Dev->Width), Bottom = min(R->bottom, (LONG)Dev->Height);
     LONG y;
 
+    if (Dev->Scaled) {
+        ScaleRect(Dev, Src, SrcPitch, R);
+        return;
+    }
     if (Right <= Left || Bottom <= Top) {
         return;
     }
@@ -245,6 +308,15 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
         }
     }
 
+    Dev->DeskWidth = Dev->Width;
+    Dev->DeskHeight = Dev->Height;
+    if (Dev->Width == SCALED_PANEL_WIDTH && Dev->Height >= SCALED_HEIGHT) {
+        Dev->Scaled = TRUE;
+        Dev->DeskWidth = DESK_WIDTH;
+        Dev->DeskHeight = DESK_HEIGHT;
+        Dev->OffsetY = (Dev->Height - SCALED_HEIGHT) / 2;
+    }
+    TRACE("DESK", ((ULONG64)Dev->DeskWidth << 32) | Dev->DeskHeight, Dev->OffsetY);
     Dev->FbSize = (SIZE_T)Dev->Pitch * Dev->Height;
     Dev->Fb = (PUCHAR)MmMapIoSpaceEx(Dev->FbPhys, Dev->FbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     TRACE("SMAP", Dev->Fb, Dev->FbSize);
@@ -340,12 +412,39 @@ static NTSTATUS Woa64QueryChildStatus(IN_CONST_PVOID MiniportDeviceContext, INOU
     }
 }
 
+/*
+ * The monitor descriptor (EDID 1.4) of the scaled picture: 1440 x 2560 on 64 mm x 113 mm, the part of akita's 6.1"
+ * panel the picture covers. Windows takes the physical size from it; without one it assumes a desktop monitor
+ * (96 dpi) and draws its UI at 100 %, a quarter of the size a phone of this resolution gets. Manufacturer "AKI",
+ * one detailed timing (60 Hz), name "akita panel". Generated, checksum included.
+ */
+static const UCHAR gScaledEdid[128] = {
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x05, 0x69, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x24, 0x01, 0x04, 0x80, 0x06, 0x0B, 0x78, 0x02, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
+    0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x80, 0x61, 0xA0, 0xA0, 0x50, 0x00, 0x28, 0xA0, 0x30, 0x20,
+    0x35, 0x00, 0x40, 0x71, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x61, 0x6B, 0x69,
+    0x74, 0x61, 0x20, 0x70, 0x61, 0x6E, 0x65, 0x6C, 0x0A, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+};
+
 static NTSTATUS Woa64QueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG ChildUid,
                                            INOUT_PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)MiniportDeviceContext;
+    ULONG Length;
+
     TRACE("QDES", ChildUid, ((ULONG64)DeviceDescriptor->DescriptorOffset << 32) | DeviceDescriptor->DescriptorLength);
-    return STATUS_MONITOR_NO_DESCRIPTOR;
+    if (!Dev->Scaled) {
+        return STATUS_MONITOR_NO_DESCRIPTOR;
+    }
+    if (DeviceDescriptor->DescriptorOffset >= sizeof(gScaledEdid)) {
+        return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+    }
+    Length = min(DeviceDescriptor->DescriptorLength, (ULONG)sizeof(gScaledEdid) - DeviceDescriptor->DescriptorOffset);
+    RtlCopyMemory(DeviceDescriptor->DescriptorBuffer, gScaledEdid + DeviceDescriptor->DescriptorOffset, Length);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS Woa64SetPowerState(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG DeviceUid,
@@ -724,7 +823,7 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
     }
 
     /* The source image belongs to the caller; lock it for the duration of the copy. */
-    Size = (SIZE_T)P->Pitch * Dev->Height;
+    Size = (SIZE_T)P->Pitch * Dev->DeskHeight;
     Mdl = IoAllocateMdl(P->pSource, (ULONG)Size, FALSE, FALSE, NULL);
     if (Mdl == NULL) {
         if (Trace) { TRACE("PRSX", STATUS_INSUFFICIENT_RESOURCES, __LINE__); }
@@ -740,6 +839,11 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
     }
     Src = (const UCHAR *)MmGetSystemAddressForMdlSafe(Mdl, HighPagePriority | MdlMappingNoExecute);
     if (Src != NULL) {
+        if (Dev->Scaled && !Dev->BandsCleared) {
+            /* what the firmware left above and below the picture */
+            FillFramebuffer(Dev, 0xFF000000);
+            Dev->BandsCleared = TRUE;
+        }
         /* moved areas already hold their new content in the source image */
         for (i = 0; i < P->NumMoves; i++) {
             CopyRect(Dev, Src, P->Pitch, &P->pMoves[i].DestRect);
