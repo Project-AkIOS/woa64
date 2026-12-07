@@ -27,6 +27,9 @@
     <DriverType>Miniport</DriverType>
     <DriverTargetPlatform>Universal</DriverTargetPlatform>
   </PropertyGroup>
+  <ImportGroup Label="ExtensionSettings">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.props" />
+  </ImportGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <OutDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</OutDir>
@@ -41,7 +44,7 @@
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>storport.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>storport.lib;ntoskrnl.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -51,10 +54,16 @@
     <ClCompile Include="Woa64Ufs.c" />
   </ItemGroup>
   <ItemGroup>
+    <MARMASM Include="Woa64UfsHvc.asm" />
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="Ufshci.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="Woa64Ufs.inf" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.targets" />
+  </ImportGroup>
 </Project>

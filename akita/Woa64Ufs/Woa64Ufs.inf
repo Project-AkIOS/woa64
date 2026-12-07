@@ -48,6 +48,7 @@ AddReg         = Woa64Ufs_Parameters
 [Woa64Ufs_Parameters]
 HKR, "Parameters\PnpInterface", "0", %REG_DWORD%, 0x00000001   ; Internal
 HKR, "Parameters", "BusType", %REG_DWORD%, 0x00000013          ; BusTypeUfs
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001      ; bring-up: trace points to the EL2 monitor
 
 [Strings]
 Provider             = "Akita WoA"

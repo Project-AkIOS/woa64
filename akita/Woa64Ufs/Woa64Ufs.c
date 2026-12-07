@@ -10,6 +10,13 @@
     initialised): it stops the firmware's request lists and installs its own, without resetting the host
   - marks each slot as carrying a SCSI command before ringing its doorbell
   - splits data buffers into PRDT entries of at most 4 KiB, the host's limit
+  - runs a request on a page-aligned bounce buffer of its slot when the buffer has a piece that does not start on a
+    4 KiB boundary, or a short piece that is not the last: the host moves a whole 4 KiB for such entries and overwrites
+    the memory behind them (boots r11/r12: pool corruption, bugchecks 7E/C5; the EL2 monitor bounced the same requests
+    for storufs)
+  - completes a slot when the host clears its doorbell bit, from the interrupt and from a 10 ms timer while any
+    request is outstanding: the host sometimes finishes requests without raising IS.UTRCS (seen with storufs in
+    boots r6/r7), and a lost interrupt must not cost a request timeout and a host reset
 
   Only SCSI COMMAND UPIUs are sent; the UFS logical units 0-7 are reported as LUNs 0-7 of target 0.
 
@@ -24,7 +31,7 @@
 #define W64U_SLOTS            16                    // request slots used (the host has 32)
 #define W64U_LUNS             8
 #define W64U_PRDT_MAX         128                   // 128 x 4 KiB per request
-#define W64U_MAX_TRANSFER     (64 * PRDT_ENTRY_MAX_BYTES)
+#define W64U_MAX_TRANSFER     (32 * PRDT_ENTRY_MAX_BYTES)   // 128 KiB, also each slot's bounce buffer
 
 //
 // One command descriptor (UCD) per slot: command UPIU, response UPIU, PRDT
@@ -35,6 +42,19 @@
 #define UCD_SIZE              (UCD_PRDT_OFFSET + W64U_PRDT_MAX * sizeof (PRDT_ENTRY))
 
 #define UTRL_SIZE             0x400                 // 32 descriptors; the list must be 1 KiB aligned
+#define UNCACHED_SIZE         (W64U_SLOTS * W64U_MAX_TRANSFER + UTRL_SIZE + W64U_SLOTS * UCD_SIZE)  // bounce first: page aligned
+#define UFS_UTRLCNR           0x64                  // UFSHCI 3.0 completion notification (write 1 to clear)
+#define W64U_POLL_US          10000
+
+//
+// Bring-up trace points for the EL2 monitor (hvc #0x415A), only when the service's Parameters\MonitorTrace is 1
+// (an HVC without the monitor is undefined)
+//
+extern VOID Woa64UfsHvcTrace (ULONG Tag, ULONG64 A, ULONG64 B);
+static BOOLEAN gTrace;
+#define TAG4(a, b, c, d) ((ULONG)(a) | ((ULONG)(b) << 8) | ((ULONG)(c) << 16) | ((ULONG)(d) << 24))
+#define TRACE(t, a, b) do { if (gTrace) Woa64UfsHvcTrace (TAG4 (t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b)); } while (0)
+#define TRACE_FEW(t, a, b) do { static LONG n_; if (InterlockedIncrement (&n_) <= 8) TRACE (t, a, b); } while (0)
 
 typedef struct _W64U_EXTENSION {
     PUCHAR               Hci;                       // the mapped registers
@@ -44,8 +64,15 @@ typedef struct _W64U_EXTENSION {
     PUCHAR               Ucd[W64U_SLOTS];
     PHYSICAL_ADDRESS     UcdPa[W64U_SLOTS];
     PSCSI_REQUEST_BLOCK  Srb[W64U_SLOTS];
-    ULONG                Busy;                      // slots with a request outstanding
+    PUCHAR               Bounce[W64U_SLOTS];
+    PHYSICAL_ADDRESS     BouncePa[W64U_SLOTS];
+    ULONG                Bounced;                   // slots running on their bounce buffer (reads: copy out at the end)
+    ULONG                BounceCount;
+    ULONG                Busy;                      // slots taken by a request (descriptor may still be in the making)
+    ULONG                Issued;                    // slots whose doorbell was rung: only these can have completed
     BOOLEAN              Running;
+    BOOLEAN              TimerArmed;
+    ULONG                Rescued;                   // slots the timer found finished without an interrupt
 } W64U_EXTENSION, *PW64U_EXTENSION;
 
 static
@@ -118,6 +145,7 @@ W64uStartController (
     if (((W64uRead (Ext, UFS_HCE) & 1) == 0) || ((Hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY))) {
         StorPortDebugPrint (0, "Woa64Ufs: host not left enabled by the firmware (HCE %x, HCS %x)\n",
                             W64uRead (Ext, UFS_HCE), Hcs);
+        TRACE ("UNOH", W64uRead (Ext, UFS_HCE), Hcs);
         return FALSE;
     }
 
@@ -131,8 +159,10 @@ W64uStartController (
     W64uWrite (Ext, UFS_UTRLRSR, 1);
     W64uWrite (Ext, UFS_IE, IS_UTRCS | IS_ERRORS);
     Ext->Busy    = 0;
+    Ext->Issued  = 0;
     Ext->Running = TRUE;
     StorPortDebugPrint (0, "Woa64Ufs: started (CAP %x, VER %x, HCS %x)\n", Ext->Cap, W64uRead (Ext, UFS_VER), Hcs);
+    TRACE ("USTA", Ext->Cap, ((ULONG64)W64uRead (Ext, UFS_VER) << 32) | Hcs);
     return TRUE;
 }
 
@@ -148,23 +178,37 @@ W64uComplete (
     ULONG                Ocs = Ext->Utrl[Slot].Ocs & 0xFF;
     ULONG                Residual;
     ULONG                SenseLength;
+    BOOLEAN              Bounced = (Ext->Bounced & (1u << Slot)) != 0;
 
+    Ext->Bounced &= ~(1u << Slot);
     Ext->Srb[Slot] = NULL;
     Ext->Busy &= ~(1u << Slot);
     if (Srb == NULL) {
         return;
     }
 
-    if ((Ocs != OCS_SUCCESS) || (Rsp->TransactionType != UPIU_TYPE_RESPONSE) || (Rsp->Response != 0)) {
+    // as Linux: the SCSI status decides; the device sets Response to "target failure" alongside CHECK CONDITION
+    // (seen in boot r11: OCS 0, RESPONSE UPIU, response 1), so that byte is only traced
+    if ((Rsp->Response != 0) || (Rsp->Status != SCSISTAT_GOOD)) {
+        TRACE_FEW ("URSP", ((ULONG64)Srb->Cdb[0] << 32) | ((ULONG64)Rsp->Response << 8) | Rsp->Status,
+                   ((ULONG64)(Rsp->SenseData[2] & 0xF) << 16) | ((ULONG64)Rsp->SenseData[12] << 8) | Rsp->SenseData[13]);
+    }
+
+    if ((Ocs != OCS_SUCCESS) || (Rsp->TransactionType != UPIU_TYPE_RESPONSE)) {
         StorPortDebugPrint (0, "Woa64Ufs: slot %u failed (OCS %x, UPIU %x, response %x)\n", Slot, Ocs,
                             Rsp->TransactionType, Rsp->Response);
         Srb->SrbStatus = SRB_STATUS_ERROR;
+        TRACE_FEW ("UFAI", Slot, ((ULONG64)Ocs << 16) | ((ULONG64)Rsp->TransactionType << 8) | Rsp->Response);
     } else if (Rsp->Status == SCSISTAT_GOOD) {
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         Residual = W64uGetBe32 (Rsp->ResidualTransferCount);
         if ((Residual != 0) && (Residual <= Srb->DataTransferLength)) {
             Srb->DataTransferLength -= Residual;
             Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;   // an underrun, as Storport reports it
+        }
+
+        if (Bounced && (Srb->SrbFlags & SRB_FLAGS_DATA_IN)) {
+            RtlCopyMemory (Srb->DataBuffer, Ext->Bounce[Slot], Srb->DataTransferLength);
         }
     } else {
         Srb->ScsiStatus = Rsp->Status;
@@ -189,6 +233,57 @@ W64uComplete (
     StorPortNotification (RequestComplete, Ext, Srb);
 }
 
+//
+// Slots whose doorbell bit the host cleared have completed (caller holds the interrupt lock or is the ISR)
+//
+static
+ULONG
+W64uCollect (
+    _In_ PW64U_EXTENSION Ext
+    )
+{
+    ULONG  Done = Ext->Issued & ~W64uRead (Ext, UFS_UTRLDBR);   // not Busy: a slot being filled has no doorbell yet
+    ULONG  Slot;                                                 // (boot r13: such slots completed empty, OCS 0 / F)
+
+    if (Done != 0) {
+        Ext->Issued &= ~Done;
+        W64uWrite (Ext, UFS_UTRLCNR, Done);
+        for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
+            if (Done & (1u << Slot)) {
+                W64uComplete (Ext, Slot);
+            }
+        }
+    }
+
+    return Done;
+}
+
+static
+VOID
+W64uTimer (
+    _In_ PVOID DeviceExtension
+    )
+{
+    PW64U_EXTENSION   Ext = (PW64U_EXTENSION)DeviceExtension;
+    STOR_LOCK_HANDLE  Lock;
+    ULONG             Done;
+    BOOLEAN           Again;
+
+    StorPortAcquireSpinLock (Ext, InterruptLock, NULL, &Lock);
+    Done = W64uCollect (Ext);
+    if (Done != 0) {
+        Ext->Rescued++;
+        TRACE_FEW ("URES", Done, ((ULONG64)Ext->Rescued << 32) | W64uRead (Ext, UFS_IS));
+    }
+
+    Again = (Ext->Busy != 0) && Ext->Running;
+    Ext->TimerArmed = Again;
+    StorPortReleaseSpinLock (Ext, &Lock);
+    if (Again) {
+        StorPortNotification (RequestTimerCall, Ext, W64uTimer, W64U_POLL_US);
+    }
+}
+
 static
 BOOLEAN
 W64uExecuteScsi (
@@ -205,6 +300,7 @@ W64uExecuteScsi (
     ULONG                      Index;
     ULONG                      Direction = UTRD_DD_NONE;
     UCHAR                      Flags = 0;
+    BOOLEAN                    Bounce = FALSE;
     STOR_LOCK_HANDLE           Lock;
 
     if ((Srb->PathId != 0) || (Srb->TargetId != 0) || (Srb->Lun >= W64U_LUNS)) {
@@ -257,11 +353,48 @@ W64uExecuteScsi (
     W64uPutBe32 (Cmd->ExpectedDataTransferLength, (Direction == UTRD_DD_NONE) ? 0 : Srb->DataTransferLength);
     StorPortCopyMemory (Cmd->Cdb, Srb->Cdb, Srb->CdbLength);
 
-    // the PRDT: each scatter/gather element cut at 4 KiB boundaries
+    // the PRDT: each scatter/gather element cut at 4 KiB boundaries; a table the host would mishandle (a piece not
+    // starting on a 4 KiB boundary, or a short piece before the last) is replaced by the slot's bounce buffer
     if (Direction != UTRD_DD_NONE) {
         Sgl  = StorPortGetScatterGatherList (Ext, Srb);
         Prdt = (PPRDT_ENTRY)(Ext->Ucd[Slot] + UCD_PRDT_OFFSET);
         for (Index = 0; (Sgl != NULL) && (Index < Sgl->NumberOfElements); Index++) {
+            if ((Sgl->List[Index].PhysicalAddress.LowPart & (PRDT_ENTRY_MAX_BYTES - 1)) ||
+                ((Sgl->List[Index].Length & (PRDT_ENTRY_MAX_BYTES - 1)) && (Index != Sgl->NumberOfElements - 1))) {
+                Bounce = TRUE;
+            }
+        }
+
+        if (Bounce && (Srb->DataBuffer != NULL)) {
+            ULONG  Off;
+
+            if (Direction == UTRD_DD_WRITE) {
+                RtlCopyMemory (Ext->Bounce[Slot], Srb->DataBuffer, Srb->DataTransferLength);
+            }
+
+            for (Off = 0; Off < Srb->DataTransferLength; Off += PRDT_ENTRY_MAX_BYTES) {
+                ULONG64  Address = (ULONG64)Ext->BouncePa[Slot].QuadPart + Off;
+                ULONG    Piece   = Srb->DataTransferLength - Off;
+
+                if (Piece > PRDT_ENTRY_MAX_BYTES) {
+                    Piece = PRDT_ENTRY_MAX_BYTES;
+                }
+
+                Prdt[Entries].Dba      = (ULONG)Address;
+                Prdt[Entries].DbaU     = (ULONG)(Address >> 32);
+                Prdt[Entries].Reserved = 0;
+                Prdt[Entries].Dbc      = Piece - 1;
+                Entries++;
+            }
+
+            Ext->BounceCount++;
+            TRACE_FEW ("UBNC", ((ULONG64)Srb->Cdb[0] << 32) | Srb->DataTransferLength,
+                       Sgl->List[0].PhysicalAddress.QuadPart);
+        } else if (Bounce) {
+            Sgl = NULL;                             // no system address of the buffer: fail the request
+        }
+
+        for (Index = 0; !Bounce && (Sgl != NULL) && (Index < Sgl->NumberOfElements); Index++) {
             ULONG64  Address = (ULONG64)Sgl->List[Index].PhysicalAddress.QuadPart;
             ULONG    Left    = Sgl->List[Index].Length;
 
@@ -314,10 +447,22 @@ W64uExecuteScsi (
 
     // the slot carries a SCSI command (Samsung's nexus type), then the doorbell
     StorPortAcquireSpinLock (Ext, InterruptLock, NULL, &Lock);
+    if (Bounce) {
+        Ext->Bounced |= 1u << Slot;
+    }
+
     W64uWrite (Ext, VS_UTRL_NEXUS_TYPE, W64uRead (Ext, VS_UTRL_NEXUS_TYPE) | (1u << Slot));
     W64uBarrier ();
+    Ext->Issued |= 1u << Slot;
     W64uWrite (Ext, UFS_UTRLDBR, 1u << Slot);
-    StorPortReleaseSpinLock (Ext, &Lock);
+    if (!Ext->TimerArmed) {
+        Ext->TimerArmed = TRUE;
+        StorPortReleaseSpinLock (Ext, &Lock);
+        StorPortNotification (RequestTimerCall, Ext, W64uTimer, W64U_POLL_US);
+    } else {
+        StorPortReleaseSpinLock (Ext, &Lock);
+    }
+
     return TRUE;
 }
 
@@ -347,6 +492,7 @@ W64uFindAdapter (
     UNREFERENCED_PARAMETER (ArgumentString);
     UNREFERENCED_PARAMETER (Reserved3);
 
+    TRACE ("UFND", ConfigInfo->NumberOfAccessRanges, ((ULONG64)Range->RangeStart.LowPart << 32) | Range->RangeLength);
     if ((ConfigInfo->NumberOfAccessRanges < 1) || (Range->RangeLength < 0x2000)) {
         return SP_RETURN_NOT_FOUND;                 // the vendor HCI block (+0x1100) must be in the range too
     }
@@ -354,6 +500,7 @@ W64uFindAdapter (
     Ext->Hci = (PUCHAR)StorPortGetDeviceBase (Ext, ConfigInfo->AdapterInterfaceType, ConfigInfo->SystemIoBusNumber,
                                               Range->RangeStart, Range->RangeLength, FALSE);
     if (Ext->Hci == NULL) {
+        TRACE ("UNOM", 0, 0);
         return SP_RETURN_ERROR;
     }
 
@@ -370,16 +517,23 @@ W64uFindAdapter (
     ConfigInfo->MaximumNumberOfLogicalUnits = W64U_LUNS;
     ConfigInfo->InitiatorBusId[0]           = 1;
     ConfigInfo->SynchronizationModel        = StorSynchronizeFullDuplex;
-    ConfigInfo->MapBuffers                  = STOR_MAP_NON_READ_WRITE_BUFFERS;
+    ConfigInfo->MapBuffers                  = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;   // for bounce copies
     ConfigInfo->Dma64BitAddresses           = (Ext->Cap & CAP_64AS) ? SCSI_DMA64_MINIPORT_SUPPORTED : 0;
 
     // the request list and one command descriptor per slot, in uncached memory
-    Uncached = (PUCHAR)StorPortGetUncachedExtension (Ext, ConfigInfo, UTRL_SIZE + W64U_SLOTS * UCD_SIZE);
+    Uncached = (PUCHAR)StorPortGetUncachedExtension (Ext, ConfigInfo, UNCACHED_SIZE);
     if (Uncached == NULL) {
+        TRACE ("UNOU", 0, 0);
         return SP_RETURN_ERROR;
     }
 
-    RtlZeroMemory (Uncached, UTRL_SIZE + W64U_SLOTS * UCD_SIZE);
+    RtlZeroMemory (Uncached, UNCACHED_SIZE);
+    for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
+        Ext->Bounce[Slot]   = Uncached + Slot * W64U_MAX_TRANSFER;
+        Ext->BouncePa[Slot] = StorPortGetPhysicalAddress (Ext, NULL, Ext->Bounce[Slot], &Length);
+    }
+
+    Uncached   += W64U_SLOTS * W64U_MAX_TRANSFER;
     Ext->Utrl   = (PUTRD)Uncached;
     Ext->UtrlPa = StorPortGetPhysicalAddress (Ext, NULL, Uncached, &Length);
     for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
@@ -438,8 +592,6 @@ W64uInterrupt (
 {
     PW64U_EXTENSION  Ext = (PW64U_EXTENSION)DeviceExtension;
     ULONG            Is  = W64uRead (Ext, UFS_IS);
-    ULONG            Done;
-    ULONG            Slot;
 
     if (Is == 0) {
         return FALSE;
@@ -447,19 +599,13 @@ W64uInterrupt (
 
     W64uWrite (Ext, UFS_IS, Is);
     if (Is & IS_ERRORS) {
+        TRACE_FEW ("UERR", Is, W64uRead (Ext, UFS_UECPA));
         StorPortDebugPrint (0, "Woa64Ufs: error interrupt (IS %x, UECPA %x, UECDL %x, UECN %x, UECT %x)\n", Is,
                             W64uRead (Ext, UFS_UECPA), W64uRead (Ext, UFS_UECDL), W64uRead (Ext, UFS_UECN),
                             W64uRead (Ext, UFS_UECT));
     }
 
-    // a slot whose doorbell bit the host cleared has completed
-    Done = Ext->Busy & ~W64uRead (Ext, UFS_UTRLDBR);
-    for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
-        if (Done & (1u << Slot)) {
-            W64uComplete (Ext, Slot);
-        }
-    }
-
+    W64uCollect (Ext);
     return TRUE;
 }
 
@@ -478,7 +624,9 @@ W64uResetBus (
         Ext->Srb[Slot] = NULL;
     }
 
-    Ext->Busy = 0;
+    Ext->Busy    = 0;
+    Ext->Issued  = 0;
+    Ext->Bounced = 0;
     StorPortCompleteRequest (Ext, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     return TRUE;
 }
@@ -524,6 +672,39 @@ W64uAdapterControl (
     }
 }
 
+static
+BOOLEAN
+W64uReadMonitorTrace (
+    _In_ PUNICODE_STRING RegistryPath
+    )
+{
+    OBJECT_ATTRIBUTES               Oa;
+    UNICODE_STRING                  Name;
+    HANDLE                          Service, Params;
+    UCHAR                           Buffer[sizeof (KEY_VALUE_PARTIAL_INFORMATION) + sizeof (ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION  Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    ULONG                           Length, Value = 0;
+
+    InitializeObjectAttributes (&Oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS (ZwOpenKey (&Service, KEY_READ, &Oa))) {
+        RtlInitUnicodeString (&Name, L"Parameters");
+        InitializeObjectAttributes (&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, Service, NULL);
+        if (NT_SUCCESS (ZwOpenKey (&Params, KEY_READ, &Oa))) {
+            RtlInitUnicodeString (&Name, L"MonitorTrace");
+            if (NT_SUCCESS (ZwQueryValueKey (Params, &Name, KeyValuePartialInformation, Info, sizeof (Buffer), &Length)) &&
+                (Info->Type == REG_DWORD) && (Info->DataLength == sizeof (ULONG))) {
+                Value = *(PULONG)Info->Data;
+            }
+
+            ZwClose (Params);
+        }
+
+        ZwClose (Service);
+    }
+
+    return Value == 1;
+}
+
 ULONG
 DriverEntry (
     _In_ PVOID DriverObject,
@@ -532,9 +713,11 @@ DriverEntry (
 {
     HW_INITIALIZATION_DATA  Init;
 
+    gTrace = W64uReadMonitorTrace ((PUNICODE_STRING)RegistryPath);
+    TRACE ("UENT", 0, 0);
     RtlZeroMemory (&Init, sizeof (Init));
     Init.HwInitializationDataSize = sizeof (HW_INITIALIZATION_DATA);
-    Init.AdapterInterfaceType     = Internal;
+    Init.AdapterInterfaceType     = ACPIBus;               // an ACPI device (DSDT UFS0), as storufs registers
 #pragma warning(suppress: 4152)            // the field is a PVOID (physical or virtual miniport)
     Init.HwFindAdapter            = W64uFindAdapter;
     Init.HwInitialize             = W64uInitialize;
@@ -544,11 +727,16 @@ DriverEntry (
     Init.HwAdapterControl         = W64uAdapterControl;
     Init.DeviceExtensionSize      = sizeof (W64U_EXTENSION);
     Init.NumberOfAccessRanges     = 1;
-    Init.MapBuffers               = STOR_MAP_NON_READ_WRITE_BUFFERS;
+    Init.MapBuffers               = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     Init.NeedPhysicalAddresses    = TRUE;
     Init.TaggedQueuing            = TRUE;
     Init.AutoRequestSense         = TRUE;
     Init.MultipleRequestPerLu     = TRUE;
 
-    return StorPortInitialize (DriverObject, RegistryPath, &Init, NULL);
+    {
+        ULONG  Status = StorPortInitialize (DriverObject, RegistryPath, &Init, NULL);
+
+        TRACE ("UINI", Status, 0);
+        return Status;
+    }
 }

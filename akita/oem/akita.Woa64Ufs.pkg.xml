@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Ufs: the boot storage driver, a Storport miniport for akita's Exynos UFS host (DSDT UFS0, ACPI\AKWP0001).
+     It adopts the link the firmware brought up and completes requests by doorbell, from the interrupt and from a
+     10 ms timer (the host does not always raise its completion interrupt). Boot start (the OS volume is on it). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Ufs">
+  <Components>
+    <Driver InfSource="Woa64Ufs\Woa64Ufs.inf">
+      <Reference Source="Woa64Ufs\Woa64Ufs.sys"/>
+      <Files>
+        <File Source="Woa64Ufs\Woa64Ufs.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>
