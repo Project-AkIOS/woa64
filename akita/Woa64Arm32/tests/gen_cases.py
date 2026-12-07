@@ -20,7 +20,7 @@ import os, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 MC = os.environ.get('LLVM_MC', 'llvm-mc')
 OBJCOPY = os.environ.get('LLVM_OBJCOPY', 'llvm-objcopy')
-TRIPLE = ['-triple=thumbv7a-none-eabi', '-mattr=+vfp4,+neon,+hwdiv,+v8,+crypto,+crc']
+TRIPLE = ['-triple=thumbv7a-none-eabi', '-mattr=+vfp4,+neon,+hwdiv,+v8,+fp-armv8,+crypto,+crc']
 
 def parse_val(k, v):
     if k[0] == "s" and v.endswith("f") and not v.lower().startswith("0x"):

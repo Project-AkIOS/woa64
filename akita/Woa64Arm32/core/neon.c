@@ -4,7 +4,7 @@
  * caller) and covers, per the ARMv7-A ARM (A7.4):
  *   3 registers same length: VHADD/VRHADD/VHSUB, VQADD/VQSUB, VSHL/VQSHL/VRSHL/VQRSHL (register), VABD/VABA,
  *     VMLA/VMLS/VMUL (integer, VMUL.P8), VPMAX/VPMIN/VPADD, VQDMULH/VQRDMULH, and the F32 forms VADD/VSUB/VPADD/
- *     VABD/VMLA/VMLS/VMUL/VFMA/VFMS/VCEQ/VCGE/VCGT/VACGE/VACGT/VMAX/VMIN/VPMAX/VPMIN/VRECPS/VRSQRTS
+ *     VABD/VMLA/VMLS/VMUL/VFMA/VFMS/VCEQ/VCGE/VCGT/VACGE/VACGT/VMAX/VMIN/VPMAX/VPMIN/VRECPS/VRSQRTS, VMAXNM/VMINNM
  *   2 registers and shift: VSHR/VSRA/VRSHR/VRSRA/VSRI/VSHL/VSLI/VQSHL/VQSHLU, VSHRN/VRSHRN/VQ(R)SHR(U)N,
  *     VSHLL/VMOVL, VCVT fixed<->F32
  *   3 registers different lengths: VADDL/VADDW/VSUBL/VSUBW, V(R)ADDHN/V(R)SUBHN, VABAL/VABDL, VMLAL/VMLSL/VMULL
@@ -13,7 +13,8 @@
  *     VQDMULH/VQRDMULH
  *   2 registers miscellaneous: VREV16/32/64, VPADDL/VPADAL, VCLS/VCLZ/VCNT/VMVN, VQABS/VQNEG, compares with zero,
  *     VABS/VNEG (integer, F32), VSWP/VTRN/VUZP/VZIP, VMOVN/VQMOVN/VQMOVUN, VSHLL (maximum shift), VRECPE/VRSQRTE
- *     (exact, not the 8-bit hardware estimate), VCVT F32<->S32/U32
+ *     (the hardware's 8-bit estimates), VCVT F32<->S32/U32, VCVT F16<->F32, and ARMv8 VRINT{N,X,A,Z,M,P} and
+ *     VCVT{A,N,P,M}
  *   VTBL/VTBX
  * Saturation sets FPSCR.QC. F32 lanes follow the standard FPSCR value (flush-to-zero, default NaN, nearest).
  */
@@ -129,6 +130,16 @@ static float fmin_arm(float a, float b)
     return a < b ? a : b;
 }
 
+/* FPMaxNum / FPMinNum: a quiet NaN against a number loses; a signalling NaN is invalid (the default NaN, IOC) */
+static float fmaxmin_nm(arm32_cpu *cpu, float a, float b, unsigned min)
+{
+    uint32_t ua = fbits(a), ub = fbits(b);
+    if ((fnan(a) && !(ua & 0x00400000u)) || (fnan(b) && !(ub & 0x00400000u))) { FPSCR |= 1; return bitsf(0x7fc00000u); }
+    if (fnan(a) && !fnan(b)) a = b;
+    else if (fnan(b) && !fnan(a)) b = a;
+    return min ? fmin_arm(a, b) : fmax_arm(a, b);
+}
+
 /* VRECPS / VRSQRTS (AArch32 FPRecipStep / FPRSqrtStep; only AArch64's FRECPS / FRSQRTS are fused): the product is
  * rounded and flushed first; FPRSqrtStep's (3 - p) / 2 is one rounding (FPHalvedSub) */
 static float frecps(arm32_cpu *cpu, float a, float b)
@@ -208,8 +219,7 @@ static arm32_event three_same(arm32_cpu *cpu, uint32_t a32)
         unsigned sz = BIT(a32, 20), op = BIT(a32, 21);
         if (sz) return ARM32_EV_UNDEFINED;
         unsigned fc = regs * 2;
-        if ((A == 12 && (U || !B)) || (A == 13 && U && B && op) || (A == 14 && ((!B && !U && op) || (B && !U))) ||
-            (A == 15 && B && U))
+        if ((A == 12 && (U || !B)) || (A == 13 && U && B && op) || (A == 14 && ((!B && !U && op) || (B && !U))))
             return ARM32_EV_UNDEFINED;
         if (((A == 13 && U && !B && !op) || (A == 15 && U && !B)) && Q) return ARM32_EV_UNDEFINED;
         unsigned fpm = neon_fp_begin(cpu);
@@ -252,6 +262,7 @@ static arm32_event three_same(arm32_cpu *cpu, uint32_t a32)
                 continue;
             default:                                                                     /* 15 */
                 if (!B) o = op ? fmin_arm(a, b) : fmax_arm(a, b);                        /* VMIN / VMAX */
+                else if (U) o = fmaxmin_nm(cpu, a, b, op);                               /* VMAXNM / VMINNM (v8) */
                 else o = op ? frsqrts(cpu, a, b) : frecps(cpu, a, b);                    /* VRSQRTS / VRECPS */
             }
             setf(&r, i, fout(cpu, o));
@@ -608,9 +619,41 @@ static arm32_event two_misc(arm32_cpu *cpu, uint32_t a32)
         return ARM32_EV_UNDEFINED;
     }
 
+    if (A == 2 && (B == 24 || B == 28)) {                 /* VCVT.F16.F32 (Qm -> Dd) / VCVT.F32.F16 (Dm -> Qd) */
+        if (size != 1 || (B == 24 ? m : d) & 1) return ARM32_EV_UNDEFINED;
+        unsigned fpm = neon_fp_begin(cpu);
+        if (B == 24) {
+            vget(cpu, &x, m, 2);
+            for (unsigned i = 0; i < 4; i++)
+                setl(&r, i, 2, fp_double_to_half((double)fin(cpu, fl(&x, i)), FPR_N, &FPSCR, 1));
+            vput(cpu, &r, d, 1);
+        } else {
+            vget(cpu, &x, m, 1);
+            for (unsigned i = 0; i < 4; i++) setf(&r, i, (float)fp_half_to_double((uint16_t)ul(&x, i, 2), &FPSCR, 1));
+            vput(cpu, &r, d, 2);
+        }
+        neon_fp_end(cpu, fpm);
+        return ARM32_EV_NONE;
+    }
+
     if (Q && ((d | m) & 1)) return ARM32_EV_UNDEFINED;
     vget(cpu, &x, m, regs); vget(cpu, &z, d, regs);
     r = z;
+
+    if (A == 2 && B >= 16) {                              /* VRINT{N,X,A,Z,M,P}.F32 (v8): bits 9:7 = op */
+        static const signed char rmode[8] = { FPR_N, -1, FPR_A, FPR_Z, -1, FPR_M, -1, FPR_P };   /* 1 = X: nearest */
+        unsigned op = BITS(a32, 9, 7);
+        if (size != 2 || (op != 1 && rmode[op] < 0)) return ARM32_EV_UNDEFINED;
+        for (unsigned i = 0; i < cnt; i++) {
+            float f = fin(cpu, fl(&x, i));
+            if (fnan(f)) { if (!(fbits(f) & 0x00400000u)) FPSCR |= 1; setf(&r, i, bitsf(0x7fc00000u)); continue; }
+            float o = (float)fp_round_int(f, op == 1 ? FPR_N : (unsigned)rmode[op]);
+            if (op == 1 && o != f) FPSCR |= 0x10;                                    /* VRINTX: inexact */
+            setf(&r, i, o);
+        }
+        vput(cpu, &r, d, regs);
+        return ARM32_EV_NONE;
+    }
 
     if (A == 0) {
         unsigned op = B >> 1;
@@ -711,8 +754,15 @@ static arm32_event two_misc(arm32_cpu *cpu, uint32_t a32)
         return ARM32_EV_NONE;
     }
 
-    /* A == 3: VRECPE / VRSQRTE / VCVT F32<->integer */
-    if (e != 4 || (B >> 3) < 2) return ARM32_EV_UNDEFINED;
+    /* A == 3: VCVT{A,N,P,M} (v8), VRECPE / VRSQRTE / VCVT F32<->integer */
+    if (e != 4) return ARM32_EV_UNDEFINED;
+    if ((B >> 3) < 2) {                                   /* 0 RM op: F32 -> S32 / U32 (bit 7), rounding from RM */
+        static const unsigned rm_map[4] = { FPR_A, FPR_N, FPR_P, FPR_M };
+        unsigned mode = rm_map[BITS(a32, 9, 8)], uns = BIT(a32, 7);
+        for (unsigned i = 0; i < cnt; i++) setl(&r, i, 4, fp_to_i32((double)fin(cpu, fl(&x, i)), uns, mode, &FPSCR));
+        vput(cpu, &r, d, regs);
+        return ARM32_EV_NONE;
+    }
     unsigned fpm = neon_fp_begin(cpu);
     for (unsigned i = 0; i < cnt; i++) {
         uint32_t u = (uint32_t)ul(&x, i, 4);

@@ -2,12 +2,13 @@
  *
  * Implemented: VLDR/VSTR, VLDM/VSTM/VPUSH/VPOP, VMOV (core<->S, 2core<->D/2S, core<->scalar, imm, reg),
  * VMRS/VMSR, VDUP (core), VFP arithmetic (VMLA/VMLS/VNMLA/VNMLS/VMUL/VNMUL/VADD/VSUB/VDIV/VFMA/VFMS/
- * VFNMA/VFNMS), VABS/VNEG/VSQRT, VCMP/VCMPE, VCVT (f32<->f64, int<->fp, fixed<->fp),
+ * VFNMA/VFNMS), VABS/VNEG/VSQRT, VCMP/VCMPE, VCVT (f32<->f64, int<->fp, fixed<->fp), VCVTB/VCVTT (half),
+ * ARMv8: VRINT{R,Z,X,A,N,P,M}, VSEL, VMAXNM/VMINNM, VCVT{A,N,P,M},
  * NEON: VLD1/VST1 (multiple, single lane, all lanes), 3-same logical ops (VAND/VBIC/VORR/VORN/VEOR/
  * VBSL/VBIT/VBIF), VADD/VSUB/VCEQ/VTST/VMAX/VMIN (integer), 1-reg modified immediate (VMOV/VMVN/VORR/VBIC),
  * VDUP (scalar), VEXT; everything else of NEON data processing is in neon.c.
- * Not implemented (reported as ARM32_EV_UNDEFINED): half-precision conversions,
- * FPSCR exception flags/trap emulation beyond comparison flags, flush-to-zero, default-NaN mode.
+ * Rounding, FZ, DN and the cumulative flags come from the host FPU in the guest's mode (fpenv.h).
+ * Not implemented: FPSCR.AHP (the alternative half format), floating-point exception traps.
  */
 #include "arm32int.h"
 #include "fpenv.h"
@@ -45,25 +46,14 @@ static void fp_compare(arm32_cpu *cpu, double a, double b)
     FPSCR = (FPSCR & 0x0fffffffu) | (f << 28);
 }
 
-/* stays in double: (int64_t)trunc(v) would fold into one truncating conversion, which raises inexact */
-static double round_mode_apply(double v, unsigned rmode)
-{
-    switch (rmode) {
-    case 0: return nearbyint(v);             /* the host rounds to nearest-even in this mode */
-    case 1: return ceil(v);
-    case 2: return floor(v);
-    default: return trunc(v);
-    }
-}
-
-/* FPToFixed: round in rmode, saturate to a bits-wide integer; NaN and saturation raise IOC, an in-range inexact result
- * IXC (the flags are set here, not left to the host's conversions) */
+/* FPToFixed: round in rmode (FPR_*, fpenv.h; stays in double, as (int64_t)trunc(v) would fold into one raising
+ * conversion), saturate to a bits-wide integer; NaN and saturation raise IOC, an in-range inexact result IXC */
 static uint32_t fp_to_int(arm32_cpu *cpu, double v, int is_signed, unsigned rmode, unsigned bits)
 {
     double hi = is_signed ? (double)((1ull << (bits - 1)) - 1) : (double)((1ull << bits) - 1);
     double lo = is_signed ? -(double)(1ull << (bits - 1)) : 0.0;
     if (v != v) { FPSCR |= 1; return 0; }
-    double r = round_mode_apply(v, rmode);
+    double r = fp_round_int(v, rmode);
     if (r > hi) { FPSCR |= 1; return (uint32_t)(int64_t)hi; }
     if (r < lo) { FPSCR |= 1; return (uint32_t)(int64_t)lo; }
     if (r != v) FPSCR |= 0x10;
@@ -77,7 +67,10 @@ static double cvt_src(arm32_cpu *cpu, unsigned dbl, unsigned r)
     int den;
     if (dbl) { uint64_t b = cpu->ctx->D[r]; den = !(b & 0x7ff0000000000000ull) && (b & 0x000fffffffffffffull); }
     else     { uint32_t b = *sreg(cpu, r);  den = !(b & 0x7f800000u) && (b & 0x007fffffu); }
-    if (den && (FPSCR & (1u << 24))) { FPSCR |= FPSCR_IDC; return 0.0; }
+    if (den && (FPSCR & (1u << 24))) {                    /* flushed to a zero of the operand's sign */
+        FPSCR |= FPSCR_IDC;
+        return (dbl ? cpu->ctx->D[r] >> 63 : *sreg(cpu, r) >> 31) ? -0.0 : 0.0;
+    }
     return dbl ? getD(cpu, r) : (double)getS(cpu, r);
 }
 
@@ -151,11 +144,42 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
         if (opc3 == 1) { if (dbl) cpu->ctx->D[d] = cpu->ctx->D[m] ^ (1ull << 63); else *sreg(cpu, d) = *sreg(cpu, m) ^ 0x80000000u; return ARM32_EV_NONE; } /* VNEG */
         if (opc3 == 3) { ARITH(sqrt(db), sqrtf(sb)); return ARM32_EV_NONE; }   /* VSQRT */
         break;
-    case 4: case 5:                              /* VCMP / VCMPE (with zero for opc2 = 5) */
-        fp_compare(cpu, GET(d), opc2 == 5 ? 0.0 : GET(m));
+    case 4: case 5: {                            /* VCMP / VCMPE (with zero for opc2 = 5) */
+        double a = GET(d), b = opc2 == 5 ? 0.0 : GET(m);
+        if (BIT(insn, 7) && (a != a || b != b)) FPSCR |= 1;   /* VCMPE: any NaN is invalid (VCMP: signalling only) */
+        fp_compare(cpu, a, b);
         return ARM32_EV_NONE;
-    case 7:                                      /* VCVT double <-> single */
-        if (opc3 != 3) break;
+    }
+    case 2: case 3: {                            /* VCVTB / VCVTT: half <-> single / double (bit 7 = top half) */
+        if (!op) break;
+        unsigned top = BIT(insn, 7), dn = BIT(FPSCR, 25);
+        if (opc2 == 2) {                         /* from half (Sm) to Sd / Dd: exact */
+            uint32_t w = *sreg(cpu, SNUM(vm, M));
+            double v = fp_half_to_double((uint16_t)(top ? w >> 16 : w), &FPSCR, dn);
+            if (dbl) setD(cpu, DNUM(vd, D), v); else setS(cpu, SNUM(vd, D), (float)v);
+        } else {                                 /* to half in Sd, the other half kept; FPSCR rounding */
+            double v = cvt_src(cpu, dbl, dbl ? DNUM(vm, M) : SNUM(vm, M));
+            uint16_t h = fp_double_to_half(v, BITS(FPSCR, 23, 22), &FPSCR, dn);
+            uint32_t *p = sreg(cpu, SNUM(vd, D));
+            *p = top ? (*p & 0xffffu) | ((uint32_t)h << 16) : (*p & 0xffff0000u) | h;
+        }
+        return ARM32_EV_NONE;
+    }
+    case 6:                                      /* VRINTR (FPSCR rounding) / VRINTZ (bit 7): no inexact */
+        if (!op) break;
+        {
+            double v = cvt_src(cpu, dbl, m), r = v != v ? v + 0.0 : fp_round_int(v, BIT(insn, 7) ? FPR_Z : BITS(FPSCR, 23, 22));
+            PUT(d, r);
+        }
+        return ARM32_EV_NONE;
+    case 7:
+        if (opc3 == 1) {                         /* VRINTX: FPSCR rounding, inexact signalled */
+            double v = cvt_src(cpu, dbl, m), r = v != v ? v + 0.0 : fp_round_int(v, BITS(FPSCR, 23, 22));
+            if (r == r && r != v) FPSCR |= 0x10;
+            PUT(d, r);
+            return ARM32_EV_NONE;
+        }
+        if (opc3 != 3) break;                    /* VCVT double <-> single */
         if (dbl) setS(cpu, SNUM(vd, D), (float)getD(cpu, m));
         else     setD(cpu, DNUM(vd, D), (double)getS(cpu, m));
         return ARM32_EV_NONE;
@@ -197,6 +221,39 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
 #undef GET
 #undef PUT
 #undef ARITH
+}
+
+/* ARMv8 VFP in the unconditional space (1111 1110 ... 101x ...0 ....): VSEL, VMAXNM / VMINNM, VRINT{A,N,P,M},
+ * VCVT{A,N,P,M}. Arithmetic follows FPSCR (FZ / DN on the host); the rounding mode comes from the encoding. */
+static arm32_event vfp_v8(arm32_cpu *cpu, uint32_t insn)
+{
+    static const unsigned rm_map[4] = { FPR_A, FPR_N, FPR_P, FPR_M };
+    unsigned D = BIT(insn, 22), N = BIT(insn, 7), M = BIT(insn, 5), dbl = BIT(insn, 8);
+    unsigned vd = BITS(insn, 15, 12), vn = BITS(insn, 19, 16), vm = insn & 15;
+    unsigned d = dbl ? DNUM(vd, D) : SNUM(vd, D), n = dbl ? DNUM(vn, N) : SNUM(vn, N), m = dbl ? DNUM(vm, M) : SNUM(vm, M);
+    if ((insn & 0xff000010u) != 0xfe000000u) return ARM32_EV_UNDEFINED;
+    if (!BIT(insn, 23)) {                                     /* VSEL<cc>: EQ VS GE GT */
+        unsigned cc = BITS(insn, 21, 20), cond = (cc << 2) | ((BIT(cc, 1) ^ BIT(cc, 0)) << 1);
+        if (BIT(insn, 6)) return ARM32_EV_UNDEFINED;
+        unsigned s = cond_pass(CPSR, cond) ? n : m;
+        if (dbl) cpu->ctx->D[d] = cpu->ctx->D[s]; else *sreg(cpu, d) = *sreg(cpu, s);
+        return ARM32_EV_NONE;
+    }
+    if (BITS(insn, 21, 20) == 0) {                            /* VMAXNM / VMINNM (bit 6): a quiet NaN loses */
+        if (dbl) setD(cpu, d, BIT(insn, 6) ? __builtin_fmin(getD(cpu, n), getD(cpu, m)) : __builtin_fmax(getD(cpu, n), getD(cpu, m)));
+        else     setS(cpu, d, BIT(insn, 6) ? __builtin_fminf(getS(cpu, n), getS(cpu, m)) : __builtin_fmaxf(getS(cpu, n), getS(cpu, m)));
+        return ARM32_EV_NONE;
+    }
+    if (BITS(insn, 21, 18) == 0xe && BITS(insn, 7, 6) == 1) { /* VRINTA / N / P / M: no inexact */
+        double v = cvt_src(cpu, dbl, m), r = v != v ? v + 0.0 : fp_round_int(v, rm_map[BITS(insn, 17, 16)]);
+        if (dbl) setD(cpu, d, r); else setS(cpu, d, (float)r);
+        return ARM32_EV_NONE;
+    }
+    if (BITS(insn, 21, 18) == 0xf && BIT(insn, 6)) {          /* VCVTA / N / P / M to Sd; bit 7 = signed */
+        *sreg(cpu, SNUM(vd, D)) = fp_to_int(cpu, cvt_src(cpu, dbl, m), BIT(insn, 7), rm_map[BITS(insn, 17, 16)], 32);
+        return ARM32_EV_NONE;
+    }
+    return ARM32_EV_UNDEFINED;
 }
 
 /* ------------------------------------------------------------------ */
@@ -472,7 +529,7 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
     if (coproc == 15 && ((insn & 0xef000000u) == 0xee000000u || (insn & 0xefe00000u) == 0xec400000u))
         return arm32_cp15(cpu, insn);                       /* MCR/MRC and MCRR/MRRC */
     if ((coproc & 0xe) != 0xa) return ARM32_EV_UNDEFINED;
-    if (BIT(insn, 28)) return ARM32_EV_UNDEFINED;           /* 0xFxxx: unconditional space, none here */
+    if (BIT(insn, 28)) return vfp_v8(cpu, insn);            /* 0xFxxx: the ARMv8 unconditional VFP instructions */
 
     /* 64-bit transfers: 1110 1100 010x */
     if ((insn & 0xffe00000u) == 0xec400000u) {
@@ -511,6 +568,7 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
                 uint32_t v;
                 if (reg == 1) { FPSCR |= host_fp_flags(); v = FPSCR; }   /* the host holds the cumulative flags */
                 else if (reg == 0) v = 0x410330c0u;           /* FPSID: VFPv3 (informational) */
+                else if (reg == 5) v = 0x00000043u;           /* MVFR2: VRINT / VSEL / VMAXNM / VCVT{A,N,P,M}, NEON v8 FP */
                 else if (reg == 6) v = 0x11111111u;           /* MVFR1 */
                 else if (reg == 7) v = 0x10110222u;           /* MVFR0 */
                 else return ARM32_EV_UNDEFINED;

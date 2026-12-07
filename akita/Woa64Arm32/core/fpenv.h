@@ -47,4 +47,108 @@ static inline uint32_t host_fp_flags(void)
 static inline void host_fp_clear(void) { feclearexcept(FE_ALL_EXCEPT); }
 #endif
 
+/* ---- software helpers shared by vfp.c and neon.c: they never depend on the host's rounding mode ------------ */
+enum { FPR_N = 0, FPR_P = 1, FPR_M = 2, FPR_Z = 3, FPR_A = 4 };   /* FPSCR.RMode order, then ties-away */
+
+static inline double fp_pow2(int e)               /* 2^e for -1022 <= e <= 1023 */
+{
+    uint64_t b = (uint64_t)(1023 + e) << 52;
+    double d;
+    __builtin_memcpy(&d, &b, 8);
+    return d;
+}
+
+/* floor of a finite a >= 0 by clearing its fraction bits: no host flag (x86's libm floor raises inexact) */
+static inline double fp_floor_pos(double a)
+{
+    uint64_t b;
+    __builtin_memcpy(&b, &a, 8);
+    int e = (int)(b >> 52) - 1023;
+    if (e < 0) return 0.0;
+    if (e < 52) b &= ~((1ull << (52 - e)) - 1);
+    __builtin_memcpy(&a, &b, 8);
+    return a;
+}
+
+/* FPRoundInt without the exceptions: v rounded to an integral value in mode; NaN / inf unchanged; zero keeps v's sign */
+static inline double fp_round_int(double v, unsigned mode)
+{
+    if (v != v || __builtin_isinf(v)) return v;
+    /* on the magnitude: a - floor(a) is exact (Sterbenz, or a itself below 1), so no host flag is raised and the
+     * host's rounding mode does not matter; v - floor(v) is not exact for -1 < v < 0 */
+    double a = __builtin_fabs(v), fa = fp_floor_pos(a), fr = a - fa, r;
+    int neg = __builtin_signbit(v) != 0;
+    switch (mode) {
+    case FPR_P: r = (!neg && fr > 0) ? fa + 1 : fa; break;
+    case FPR_M: r = (neg && fr > 0) ? fa + 1 : fa; break;
+    case FPR_Z: r = fa; break;
+    case FPR_A: r = fr >= 0.5 ? fa + 1 : fa; break;
+    default:    r = (fr > 0.5 || (fr == 0.5 && fp_floor_pos(fa * 0.5) * 2.0 != fa)) ? fa + 1 : fa; break;
+    }
+    return __builtin_copysign(r, v);
+}
+
+/* FPToFixed to a 32-bit integer: round in mode, saturate; NaN or saturation IOC, inexact IXC */
+static inline uint32_t fp_to_i32(double v, int uns, unsigned mode, uint32_t *fpscr)
+{
+    double hi = uns ? 4294967295.0 : 2147483647.0, lo = uns ? 0.0 : -2147483648.0;
+    if (v != v) { *fpscr |= 1; return 0; }
+    double r = fp_round_int(v, mode);
+    if (r > hi) { *fpscr |= 1; return uns ? 0xffffffffu : 0x7fffffffu; }
+    if (r < lo) { *fpscr |= 1; return uns ? 0 : 0x80000000u; }
+    if (r != v) *fpscr |= 0x10;
+    return (uint32_t)(int64_t)r;
+}
+
+/* IEEE half precision (FPSCR.AHP, the alternative format, is not implemented) */
+static inline double fp_half_to_double(uint16_t h, uint32_t *fpscr, int dn)
+{
+    unsigned s = h >> 15, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    double v;
+    if (e == 0x1f) {
+        if (!m) v = __builtin_inf();
+        else {
+            uint64_t b;
+            if (!(m & 0x200)) *fpscr |= 1;                                   /* signalling NaN: IOC, quieted */
+            b = dn ? 0x7ff8000000000000ull : ((uint64_t)s << 63) | 0x7ff8000000000000ull | ((uint64_t)m << 42);
+            __builtin_memcpy(&v, &b, 8);
+            return v;
+        }
+    } else if (e == 0) v = (double)m * fp_pow2(-24);
+    else v = (double)(m | 0x400) * fp_pow2((int)e - 25);
+    return s ? -v : v;
+}
+
+static inline uint16_t fp_double_to_half(double v, unsigned mode, uint32_t *fpscr, int dn)
+{
+    uint64_t b;
+    __builtin_memcpy(&b, &v, 8);
+    uint16_t s = (uint16_t)((b >> 63) << 15);
+    if (v != v) {
+        if (!(b & 0x0008000000000000ull)) *fpscr |= 1;
+        return dn ? 0x7e00 : (uint16_t)(s | 0x7e00 | ((b >> 42) & 0x1ff));
+    }
+    double a = __builtin_fabs(v);
+    if (__builtin_isinf(a)) return s | 0x7c00;
+    if (a == 0) return s;
+    int E = (int)((b >> 52) & 0x7ff) - 1023;
+    if (E > 15) goto overflow;
+    int step = (E < -14 ? -14 : E) - 10;                                     /* the result's unit in the last place */
+    double q = a * fp_pow2(-step);                                           /* exact */
+    double r = __builtin_fabs(fp_round_int(s ? -q : q, mode));
+    uint32_t M = (uint32_t)r, bits;
+    if (E < -14) bits = M;                                                   /* subnormal; 1024 = the smallest normal */
+    else {
+        int e = E + 15;
+        if (M == 2048) { M = 1024; e++; }
+        if (e >= 31) goto overflow;
+        bits = ((uint32_t)e << 10) | (M - 1024);
+    }
+    if (r != q) *fpscr |= 0x10 | (E < -14 ? 0x08 : 0);                       /* IXC; tiny and inexact: UFC */
+    return (uint16_t)(s | bits);
+overflow:
+    *fpscr |= 0x04 | 0x10;                                                   /* OFC IXC */
+    return (uint16_t)(s | ((mode == FPR_Z || (mode == FPR_P && s) || (mode == FPR_M && !s)) ? 0x7bff : 0x7c00));
+}
+
 #endif
