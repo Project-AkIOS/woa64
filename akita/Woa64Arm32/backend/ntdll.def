@@ -1,0 +1,15 @@
+LIBRARY ntdll.dll
+EXPORTS
+  RtlWow64GetCurrentCpuArea
+  RtlCopyContext
+  NtSetInformationThread
+  NtTerminateProcess
+  RtlIsProcessorFeaturePresent
+  RtlRaiseStatus
+  LdrDisableThreadCalloutsForDll
+  __C_specific_handler
+  __chkstk
+  memcpy
+  memset
+  memmove
+  NtDelayExecution

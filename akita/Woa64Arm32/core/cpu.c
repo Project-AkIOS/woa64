@@ -1,0 +1,69 @@
+/* Run loop and Thumb fetch / IT handling. Licence: MIT. */
+#include "arm32int.h"
+
+uint8_t *arm32_membase;
+
+static int thumb_is32(uint32_t hw) { return (hw >> 11) >= 0x1d; }
+
+arm32_event arm32_step(arm32_cpu *cpu)
+{
+    exec_state es;
+    arm32_event ev;
+    uint32_t pc = R(15) & ~1u;
+
+    if (!(CPSR & CPSR_T)) {
+        /* ARM (A32) state: Windows on ARM runs Thumb-2 only; A32 is not implemented. */
+        cpu->event_insn = rd32(pc);
+        return ARM32_EV_UNDEFINED;
+    }
+
+    es.pc = pc;
+    es.branched = 0;
+
+    unsigned it = it_state(CPSR);
+    uint32_t hw = rd16(pc);
+    uint32_t insn;
+    int is32 = thumb_is32(hw);
+    if (is32) {
+        insn = (hw << 16) | rd16(pc + 2);
+        es.next_pc = pc + 4;
+    } else {
+        insn = hw;
+        es.next_pc = pc + 2;
+    }
+
+    if (it) {
+        unsigned cond = it >> 4;
+        if (!cond_pass(CPSR, cond)) {
+            /* the IT state advances whether or not the instruction executes */
+            CPSR = it_set(CPSR, it_advance(it));
+            R(15) = es.next_pc;
+            cpu->insn_count++;
+            return ARM32_EV_NONE;
+        }
+    }
+
+    /* While the instruction executes, R15 and the IT bits still describe it, so a host fault
+     * inside it (a guest memory fault) leaves the context pointing at the faulting instruction. */
+    ev = is32 ? arm32_thumb32(cpu, &es, insn) : arm32_thumb16(cpu, &es, insn, it != 0);
+    if (ev != ARM32_EV_NONE) {
+        if (ev == ARM32_EV_UNDEFINED) cpu->event_insn = insn;
+        R(15) = pc;
+        return ev;
+    }
+    if (it) CPSR = it_set(CPSR, it_advance(it));
+    R(15) = es.next_pc;
+    cpu->insn_count++;
+    return ARM32_EV_NONE;
+}
+
+arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns)
+{
+    /* normalise: Windows keeps the Thumb bit in Pc as well as in Cpsr.T */
+    if (R(15) & 1) { CPSR |= CPSR_T; R(15) &= ~1u; }
+    for (uint64_t n = 0; !max_insns || n < max_insns; n++) {
+        arm32_event ev = arm32_step(cpu);
+        if (ev != ARM32_EV_NONE) return ev;
+    }
+    return ARM32_EV_LIMIT;
+}

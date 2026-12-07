@@ -1,0 +1,56 @@
+#!/bin/bash
+# Woa64Arm32: ARM32 programs on akita (Tensor G3 has no AArch32): a software CPU backend for WoW64 and the 32-bit
+# pieces the image lacks. Run in WSL (clang/lld/llvm-dlltool 19):
+#   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/kernel32.dll and a32hello.exe (ARM32) into OUT
+#   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll
+# FORWARDERS64: the image's System32\forwarders (64-bit) to regenerate guest/*.def from; the committed ones are used
+# otherwise. `ak --target woa64 drivers Woa64Arm32` calls this and kit-signs the results.
+set -e
+ROOT=$(cd "$(dirname "$0")" && pwd)
+CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c"
+
+if [ "$1" = test ]; then
+    T=$(mktemp -d)
+    (cd "$ROOT/tests" && python3 -I gen_cases.py)
+    ${CC:-cc} -O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -std=gnu11 -I"$ROOT/core" -o "$T/arm32test" \
+        $CORE "$ROOT/tests/test_main.c" "$ROOT/tests/test_ntdll.c" -lm
+    "$T/arm32test"
+    [ -n "$2" ] && "$T/arm32test" ntdll "$2"
+    rm -rf "$T"
+    exit 0
+fi
+
+OUT=${1:?usage: build.sh OUT [FORWARDERS64] | test [NTDLL32]}
+mkdir -p "$OUT/forwarders"
+B=$(mktemp -d)
+trap 'rm -rf "$B"' EXIT
+
+# the backend: ARM64, ntdll + wow64 only
+llvm-dlltool -m arm64 -d "$ROOT/backend/ntdll.def" -l "$B/ntdll64.lib"
+llvm-dlltool -m arm64 -d "$ROOT/backend/wow64.def" -l "$B/wow64.lib"
+F64="--target=aarch64-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-math-errno
+     -fno-builtin -fasynchronous-unwind-tables -Wall -Wno-unused-function -D_ARM64_ -I$ROOT/core"
+objs=""
+for f in $CORE "$ROOT/backend/btcpu.c" "$ROOT/backend/crt.c"; do
+    o="$B/$(basename "${f%.c}").obj"; clang $F64 -c "$f" -o "$o"; objs="$objs $o"
+done
+lld-link /dll /nodefaultlib /machine:arm64 /subsystem:windows /entry:DllMain /def:"$ROOT/backend/wowarmsw.def" \
+    /out:"$OUT/wowarmsw.dll" $objs "$B/ntdll64.lib" "$B/wow64.lib" /noimplib
+
+# the guest side: ARM32 (Thumb-2), ntdll only
+llvm-dlltool -m arm -d "$ROOT/guest/ntdll32.def" -l "$B/ntdll32.lib"
+F32="--target=thumbv7-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-builtin -Wall"
+if [ -n "$2" ]; then
+    for n in kernel32; do python3 -I "$ROOT/guest/gen-forwarder.py" "$2/$n.dll" "$ROOT/guest/$n.def"; done
+fi
+clang $F32 -c "$ROOT/guest/forwarder.c" -o "$B/forwarder.obj"
+for n in kernel32; do
+    lld-link /dll /nodefaultlib /machine:arm /subsystem:windows /entry:DllMain /def:"$ROOT/guest/$n.def" \
+        /out:"$OUT/forwarders/$n.dll" "$B/forwarder.obj" "$B/ntdll32.lib" /noimplib
+    python3 -I "$ROOT/guest/fix-forwards.py" "$OUT/forwarders/$n.dll" "$OUT/forwarders/$n.dll"
+done
+clang $F32 -c "$ROOT/guest/a32hello.c" -o "$B/a32hello.obj"
+clang $F32 -c "$ROOT/guest/rtdiv.c" -o "$B/rtdiv.obj"
+lld-link /nodefaultlib /machine:arm /subsystem:windows /entry:a32_main /dynamicbase /out:"$OUT/a32hello.exe" \
+    "$B/a32hello.obj" "$B/rtdiv.obj" "$B/ntdll32.lib"
+ls -la "$OUT" "$OUT/forwarders"

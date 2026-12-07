@@ -1,0 +1,97 @@
+/*
+ * arm32cpu: a portable ARMv7-A user-mode (Thumb-2 + VFPv3/NEON subset) interpreter.
+ *
+ * The CPU state *is* the Windows-on-ARM 32-bit CONTEXT record, so a WoW64 backend can
+ * point the interpreter straight at the context in the TEB's WoW64 CPU area. That keeps
+ * the CPU area current at instruction granularity (GetThreadContext from another thread
+ * during suspension, exception dispatch, NtContinue all just work).
+ *
+ * Guest memory is accessed at arm32_membase + guest_address. In the WoW64 backend
+ * arm32_membase is 0 (guest and host share the low 4 GB). In the host test harness it
+ * points at a reserved 4 GB region.
+ *
+ * Licence: MIT (see LICENSE in the repository root).
+ */
+#ifndef ARM32CPU_H
+#define ARM32CPU_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Layout identical to the Windows ARM (32-bit) CONTEXT, sizeof == 0x1A0. */
+typedef struct ARM32_CONTEXT {
+    uint32_t ContextFlags;      /* 0x000 */
+    uint32_t R[16];             /* 0x004: R0..R12, Sp(0x38), Lr(0x3C), Pc(0x40) */
+    uint32_t Cpsr;              /* 0x044 */
+    uint32_t Fpscr;             /* 0x048 */
+    uint32_t Padding;           /* 0x04C */
+    uint64_t D[32];             /* 0x050: also S[0..31] / Q[0..15] */
+    uint32_t Bvr[8];            /* 0x150 */
+    uint32_t Bcr[8];            /* 0x170 */
+    uint32_t Wvr[1];            /* 0x190 */
+    uint32_t Wcr[1];            /* 0x194 */
+    uint32_t Padding2[2];       /* 0x198 */
+} ARM32_CONTEXT;
+
+#define ARM32_CONTEXT_ARM      0x00200000u
+#define ARM32_CONTEXT_CONTROL  (ARM32_CONTEXT_ARM | 0x1)
+#define ARM32_CONTEXT_INTEGER  (ARM32_CONTEXT_ARM | 0x2)
+#define ARM32_CONTEXT_FLOATING (ARM32_CONTEXT_ARM | 0x4)
+#define ARM32_CONTEXT_FULL     (ARM32_CONTEXT_ARM | 0x7)
+
+/* CPSR bits */
+#define CPSR_N (1u << 31)
+#define CPSR_Z (1u << 30)
+#define CPSR_C (1u << 29)
+#define CPSR_V (1u << 28)
+#define CPSR_Q (1u << 27)
+#define CPSR_T (1u << 5)
+#define CPSR_GE_SHIFT 16
+
+/* Why arm32_run() returned. */
+typedef enum arm32_event {
+    ARM32_EV_NONE = 0,
+    ARM32_EV_UDF,        /* Thumb UDF #imm8 (0xDExx) executed; imm in cpu->event_imm; PC = the UDF */
+    ARM32_EV_SVC,        /* SVC #imm; PC = the SVC */
+    ARM32_EV_BKPT,       /* BKPT #imm; PC = the BKPT */
+    ARM32_EV_UNDEFINED,  /* undecodable/unimplemented instruction; PC = it; cpu->event_insn */
+    ARM32_EV_LIMIT,      /* instruction budget exhausted */
+} arm32_event;
+
+typedef struct arm32_cpu {
+    ARM32_CONTEXT *ctx;
+    uint32_t tpidrurw;          /* CP15 c13,c0,2: user RW thread register (TEB32 on Windows) */
+    uint32_t tpidruro;          /* CP15 c13,c0,3 */
+    /* exclusive monitor (LDREX/STREX emulated with compare-and-swap) */
+    uint32_t excl_addr;
+    uint32_t excl_size;         /* 0 = monitor open */
+    uint64_t excl_val;
+    /* event details */
+    uint32_t event_imm;
+    uint32_t event_insn;        /* raw encoding (hw1<<16|hw2 for 32-bit Thumb) */
+    uint64_t insn_count;
+    /* optional hook for the cycle counter / UDF 0xFA, may be NULL */
+    uint64_t (*read_cycles)(struct arm32_cpu *);
+    /* optional generic timer: CNTVCT/CNTPCT (MRRC p15, c14; RtlQueryPerformanceCounter reads it directly when
+     * SharedUserData says so) and CNTFRQ; NULL / 0 = read_cycles (or the instruction count) and 19.2 MHz */
+    uint64_t (*read_timer)(struct arm32_cpu *);
+    uint32_t cntfrq;
+    uint32_t pmselr;            /* PMU event counter selection (reads back) */
+} arm32_cpu;
+
+extern uint8_t *arm32_membase;
+
+/* Run until an event or until max_insns instructions have retired (0 = unlimited). */
+arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns);
+
+/* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). */
+arm32_event arm32_step(arm32_cpu *cpu);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

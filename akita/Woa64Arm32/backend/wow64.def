@@ -1,0 +1,5 @@
+LIBRARY wow64.dll
+EXPORTS
+  Wow64SystemServiceEx
+  Wow64PassExceptionToGuest
+  Wow64IsStackExtentsCheckEnforced

@@ -1,0 +1,10 @@
+LIBRARY wowarmsw.dll
+EXPORTS
+  BTCpuProcessInit
+  BTCpuThreadInit
+  BTCpuSimulate
+  BTCpuResetToConsistentState
+  BTCpuGetBopCode
+  BTCpuFlushInstructionCache
+  BTCpuIsProcessorFeaturePresent
+  BTCpuSetContext
