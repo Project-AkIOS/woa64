@@ -3,7 +3,8 @@
  * It computes a few things that need different parts of the interpreter (integer divide, long multiply, VFP, NEON
  * through ntdll's memcpy/memset), writes them to C:\Data\a32hello.txt and also opens a file whose name carries the
  * result, so the EL2 monitor's file-open trace shows it without reading the phone's disk: \??\C:\Data\A32-<x>-<y>.
- * Exit code 0x32 when every check passed. Licence: MIT.
+ * Exit code 0x32 when every check passed, else 0xA0000000 | failed bits << 16 | a diagnostic word (see the end of
+ * a32_main). Licence: MIT.
  */
 typedef long NTSTATUS;
 typedef void *HANDLE;
@@ -24,6 +25,13 @@ __declspec(dllimport) int __stdcall RtlQueryPerformanceCounter(long long *);
 __declspec(dllimport) NTSTATUS __stdcall NtTerminateProcess(HANDLE, NTSTATUS);
 __declspec(dllimport) void *__cdecl memcpy(void *, const void *, unsigned int);
 __declspec(dllimport) void *__cdecl memset(void *, int, unsigned int);
+__declspec(dllimport) void *__stdcall RtlAddVectoredExceptionHandler(ULONG, void *);
+__declspec(dllimport) ULONG __stdcall RtlRemoveVectoredExceptionHandler(void *);
+__declspec(dllimport) void __stdcall RtlRaiseException(void *);
+__declspec(dllimport) NTSTATUS __stdcall RtlCreateUserThread(HANDLE, void *, unsigned char, ULONG, ULONG, ULONG, void *,
+                                                             void *, HANDLE *, void *);
+__declspec(dllimport) void __stdcall RtlExitUserThread(NTSTATUS);
+__declspec(dllimport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE, unsigned char, long long *);
 
 #define FILE_GENERIC_WRITE        0x120116
 #define SYNCHRONIZE               0x100000
@@ -60,6 +68,89 @@ static char *hexa(char *p, const char *label, unsigned v)
     for (int i = 28; i >= 0; i -= 4) *p++ = "0123456789ABCDEF"[(v >> i) & 15];
     *p++ = '\r'; *p++ = '\n';
     return p;
+}
+
+/* ---- exception dispatch: a guest fault goes host fault -> wow64 -> wowarmsw -> the guest's KiUserExceptionDispatcher
+ * -> vectored handler -> NtContinue. a32_faults(n) sets r4-r11, d8 and FPSCR (round towards zero) to known values,
+ * runs fault n at label a32_f<n> with r1 = 0x10, and returns r0 (the handler sets it in the context) in r0 and
+ * 1 in r1 when r4-r11, d8 and FPSCR survived. */
+__asm__(
+    ".text\n\t.thumb\n\t.p2align 2\n\t.global a32_faults\n\t.thumb_func\n"
+    "a32_faults:\n\t"
+    "push {r4-r11, lr}\n\tvpush {d8}\n\tvmrs r2, fpscr\n\tpush {r2, r3}\n\t"
+    "mov r3, #0x00c00000\n\tvmsr fpscr, r3\n\t"
+    "ldr r4, =0x44444444\n\tldr r5, =0x55555555\n\tldr r6, =0x66666666\n\tldr r7, =0x77777777\n\t"
+    "ldr r8, =0x88888888\n\tldr r9, =0x99999999\n\tldr r10, =0xaaaaaaaa\n\tldr r11, =0xbbbbbbbb\n\t"
+    "vmov d8, r4, r5\n\tmovs r1, #0x10\n\t"
+    "cmp r0, #1\n\tbeq 1f\n\tcmp r0, #2\n\tbeq 2f\n\tcmp r0, #3\n\tbeq 3f\n\tcmp r0, #4\n\tbeq 4f\n\t"
+    "cmp r0, #5\n\tbeq 5f\n"
+    ".global a32_f0\na32_f0:\n\tldr r0, [r1]\n\tb 9f\n"                 /* read of the null page */
+    "1:\n.global a32_f1\na32_f1:\n\tstr r1, [r1]\n\tb 9f\n"             /* write */
+    "2:\n.global a32_f2\na32_f2:\n\tudf #0xfe\n\tb 9f\n"                /* __debugbreak */
+    "3:\n.global a32_f3\na32_f3:\n\tudf #0xf9\n\tb 9f\n"                /* __brkdiv0 */
+    "4:\n.global a32_f4\na32_f4:\n\tudf #0x20\n\tb 9f\n"                /* unassigned 16-bit UDF */
+    "5:\n.global a32_f5\na32_f5:\n\tudf.w #0x123\n\tb 9f\n"             /* 32-bit UDF */
+    "9:\n\tmovs r1, #0\n\t"
+    "ldr r2, =0x44444444\n\tcmp r4, r2\n\tbne 8f\n\tldr r2, =0x55555555\n\tcmp r5, r2\n\tbne 8f\n\t"
+    "ldr r2, =0x66666666\n\tcmp r6, r2\n\tbne 8f\n\tldr r2, =0x77777777\n\tcmp r7, r2\n\tbne 8f\n\t"
+    "ldr r2, =0x88888888\n\tcmp r8, r2\n\tbne 8f\n\tldr r2, =0x99999999\n\tcmp r9, r2\n\tbne 8f\n\t"
+    "ldr r2, =0xaaaaaaaa\n\tcmp r10, r2\n\tbne 8f\n\tldr r2, =0xbbbbbbbb\n\tcmp r11, r2\n\tbne 8f\n\t"
+    "vmov r2, r3, d8\n\tcmp r2, r4\n\tbne 8f\n\tcmp r3, r5\n\tbne 8f\n\t"
+    "vmrs r2, fpscr\n\tmov r3, #0x00c00000\n\tcmp r2, r3\n\tbne 8f\n\t"
+    "movs r1, #1\n"
+    "8:\n\tpop {r2, r3}\n\tvmsr fpscr, r2\n\tvpop {d8}\n\tpop {r4-r11, pc}\n\t.ltorg\n");
+extern unsigned long long a32_faults(unsigned n);
+extern char a32_f0[], a32_f1[], a32_f2[], a32_f3[], a32_f4[], a32_f5[];
+
+typedef struct { ULONG Code, Flags; void *Record; void *Address; ULONG NumberParameters; ULONG Info[15]; } EXREC32;
+typedef struct { EXREC32 *Record; ULONG *Context; } EXPTRS32;  /* ARM CONTEXT as words: R0 = [1], Pc = [16] */
+static volatile ULONG vh_code, vh_addr, vh_info0, vh_info1, vh_count, vh_skip;
+
+static long __stdcall veh(EXPTRS32 *ep)
+{
+    vh_count++;
+    vh_code = ep->Record->Code;
+    vh_addr = (ULONG)ep->Record->Address;
+    vh_info0 = ep->Record->Info[0];
+    vh_info1 = ep->Record->Info[1];
+    if (vh_code == 0xE0000A32u) return -1;      /* RtlRaiseException: the context is already its caller's */
+    ep->Context[16] += vh_skip;                 /* past the faulting instruction */
+    ep->Context[1] = 0x01234A32u;               /* r0 */
+    return -1;                                  /* EXCEPTION_CONTINUE_EXECUTION */
+}
+
+/* ---- threads: atomics (LDREX/STREX, LDREXD/STREXD) under contention, and per-thread FPSCR */
+#define NITER 100000
+static volatile unsigned cnt32;
+static volatile unsigned long long cnt64;
+static volatile unsigned thr_fp[3];
+static const unsigned thr_mode[3] = { 0x00c00000u, 0x00400000u, 0x00800000u };   /* RZ, RP, RM */
+static const unsigned thr_num[3] = { 0x3f800000u, 0xbf800000u, 0x3f800000u };    /* 1, -1, 1 (divided by 3) */
+static const unsigned thr_want[3] = { 0x3eaaaaaau, 0xbeaaaaaau, 0x3eaaaaaau };   /* round to nearest: ...ab */
+
+static void set_fpscr(unsigned v) { __asm__ volatile("vmsr fpscr, %0" : : "r"(v) : "memory"); }
+static unsigned fdiv_bits(unsigned a, unsigned b)
+{
+    unsigned q;
+    __asm__ volatile("vmov s0, %1\n\tvmov s1, %2\n\tvdiv.f32 s2, s0, s1\n\tvmov %0, s2"
+                     : "=r"(q) : "r"(a), "r"(b) : "s0", "s1", "s2");
+    return q;
+}
+static void work(void)
+{
+    for (int i = 0; i < NITER; i++) {
+        __atomic_fetch_add(&cnt32, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&cnt64, 3, __ATOMIC_SEQ_CST);
+    }
+}
+static NTSTATUS __stdcall thread_main(void *arg)
+{
+    unsigned i = (unsigned)arg;
+    set_fpscr(thr_mode[i]);                     /* kept while the others run in theirs */
+    work();
+    thr_fp[i] = fdiv_bits(thr_num[i], 0x40400000u);
+    RtlExitUserThread(0);
+    return 0;
 }
 
 static volatile unsigned vin[4] = { 1000000007u, 97u, 0x12345678u, 3u };
@@ -133,6 +224,61 @@ void __stdcall a32_main(void)
             ok |= 128;
         else failed |= 128;
     }
+    /* Exception dispatch through a vectored handler and back (NtContinue): code, address, parameters, the context
+     * change, preserved registers; then RtlRaiseException (NtRaiseException). diag = first failure. */
+    unsigned diag = 0;
+    {
+        static const struct { ULONG skip, code, info0; } fc[6] = {
+            { 2, 0xC0000005u, 0 }, { 2, 0xC0000005u, 1 }, { 2, 0x80000003u, ~0u },
+            { 2, 0xC0000094u, ~0u }, { 2, 0xC000001Du, ~0u }, { 4, 0xC000001Du, ~0u } };
+        char *const fa[6] = { a32_f0, a32_f1, a32_f2, a32_f3, a32_f4, a32_f5 };
+        void *vh = RtlAddVectoredExceptionHandler(1, (void *)veh);
+        unsigned good = vh != 0;
+        for (unsigned i = 0; good && i < 6; i++) {
+            vh_skip = fc[i].skip; vh_count = 0;
+            unsigned long long r = a32_faults(i);
+            unsigned c_ok = vh_code == fc[i].code, a_ok = (vh_addr | 1) == ((ULONG)fa[i] | 1);
+            unsigned i_ok = fc[i].info0 == ~0u || (vh_info0 == fc[i].info0 && vh_info1 == 0x10);
+            unsigned r0_ok = (unsigned)r == 0x01234A32u, regs_ok = (unsigned)(r >> 32) == 1;
+            if (vh_count != 1 || !c_ok || !a_ok || !i_ok || !r0_ok || !regs_ok) {
+                diag = ((i + 1) << 12) | ((vh_count & 15) << 8) | (c_ok << 4) | (a_ok << 3) | (i_ok << 2) |
+                       (r0_ok << 1) | regs_ok;
+                good = 0;
+            }
+        }
+        if (good) {
+            EXREC32 er = { 0xE0000A32u, 0, 0, 0, 1, { 0x5150 } };
+            vh_count = 0;
+            RtlRaiseException(&er);
+            if (vh_count != 1 || vh_code != 0xE0000A32u || vh_info0 != 0x5150) {
+                diag = 0x7000 | ((vh_count & 15) << 8) | (vh_code == 0xE0000A32u);
+                good = 0;
+            }
+        }
+        if (vh) RtlRemoveVectoredExceptionHandler(vh);
+        if (good) ok |= 256; else failed |= 256;
+    }
+    /* Three more threads: contended 32- and 64-bit atomics, each thread in its own rounding mode */
+    {
+        HANDLE th[3] = { 0, 0, 0 };
+        ULONG cid[2];
+        unsigned created = 0;
+        for (unsigned i = 0; i < 3; i++)
+            if (RtlCreateUserThread((HANDLE)-1, 0, 0, 0, 0, 0, (void *)thread_main, (void *)i, &th[i], cid) >= 0)
+                created++;
+        work();
+        for (unsigned i = 0; i < 3; i++)
+            if (th[i]) { NtWaitForSingleObject(th[i], 0, 0); NtClose(th[i]); }
+        unsigned mine = fdiv_bits(0x3f800000u, 0x40400000u);          /* this thread: round to nearest */
+        unsigned fp_ok = mine == 0x3eaaaaabu;
+        for (unsigned i = 0; i < 3; i++) fp_ok &= thr_fp[i] == thr_want[i];
+        if (created == 3 && cnt32 == 4u * NITER && cnt64 == 12ull * NITER && fp_ok) ok |= 512;
+        else {
+            failed |= 512;
+            if (!diag) diag = 0x8000 | (created << 8) | ((cnt32 == 4u * NITER) << 2) | ((cnt64 == 12ull * NITER) << 1) |
+                              fp_ok;
+        }
+    }
 
     char text[256], *t = text;
     const char *hdr = "a32hello: ARM32 code ran on the software WoW64 backend\r\n";
@@ -154,5 +300,6 @@ void __stdcall a32_main(void)
     p = hex(p, ok); *p++ = L'-'; p = hex(p, failed); *p = 0;
     h = create(name);
     if (h) NtClose(h);
-    NtTerminateProcess((HANDLE)-1, failed ? 0xA32F0000 | failed : 0x32);
+    /* the exit code is what the monitor sees: 0x32, or 0xA | failed (10 bits) << 16 | diag (16 bits) */
+    NtTerminateProcess((HANDLE)-1, failed ? 0xA0000000u | ((failed & 0x3ff) << 16) | (diag & 0xffff) : 0x32);
 }

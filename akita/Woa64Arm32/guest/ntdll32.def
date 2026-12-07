@@ -8,3 +8,9 @@ EXPORTS
   NtTerminateProcess
   memcpy
   memset
+  RtlAddVectoredExceptionHandler
+  RtlRemoveVectoredExceptionHandler
+  RtlRaiseException
+  RtlCreateUserThread
+  RtlExitUserThread
+  NtWaitForSingleObject
