@@ -199,6 +199,10 @@ void BTCpuResetToConsistentState(EXCEPTION_POINTERS *ep)
 
     ULONG *reserved;
     ARM32_CONTEXT *ctx = cpu_area(&reserved);
+    {   /* arm32_run left early: FPSCR gets the host's flags, the host FPU its own mode back */
+        arm32_cpu tmp = { .ctx = ctx };
+        arm32_fp_leave(&tmp);
+    }
     if (ctx->Cpsr & CPSR_T) ctx->R[15] |= 1;
     ctx->ContextFlags = ARM32_CONTEXT_FULL;
     ep->ExceptionRecord->ExceptionAddress = (void *)(ULONG64)(ctx->R[15] & ~1u);
@@ -279,6 +283,7 @@ void BTCpuSimulate(void)
             case 0xF8:  /* system call: r12 = service, sp -> pushed r0-r3 then stack arguments */
                 skip_udf(ctx);
                 ctx->R[0] = (uint32_t)Wow64SystemServiceEx(ctx->R[12], (ULONG *)(ULONG64)ctx->R[13]);
+                cpu.excl_size = 0;      /* an exception return clears the local monitor (and the call may have switched context) */
                 break;
             case 0xFA:  /* __rdpmccntr64 */
             {

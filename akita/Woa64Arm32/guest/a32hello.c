@@ -107,6 +107,32 @@ void __stdcall a32_main(void)
         __asm__ volatile("mrc p15, #0, %0, c14, c0, #0" : "=r"(frq));
         if (pm[0] == 1.0f && pm[1] == -2.0f && frq) ok |= 64; else failed |= 64;
     }
+    /* The FP environment: FPSCR's RMode / FZ reach the host FPU and its cumulative flags come back (VFP); Advanced
+     * SIMD ignores them (FZ, DN, round to nearest) and VRECPE gives the hardware's 8-bit estimate */
+    {
+        static volatile unsigned fv[4] = { 0x3f800000u, 0x40400000u, 0x00000001u, 0x40800000u };   /* 1, 3, denormal, 4 */
+        unsigned save, rz, fz, q, z, nz[2], re;
+        __asm__ volatile(
+            "vmrs %[save], fpscr\n\t"
+            "vmov s0, %[one]\n\tvmov s1, %[three]\n\tvmov s2, %[den]\n\tvmov s3, %[four]\n\t"
+            "mov r12, #0x00c00000\n\tvmsr fpscr, r12\n\t"                 /* round towards zero, flags clear */
+            "vdiv.f32 s4, s0, s1\n\t"
+            "vmrs %[rz], fpscr\n\tvmov %[q], s4\n\t"
+            "mov r12, #0x01000000\n\tvmsr fpscr, r12\n\t"                 /* FZ */
+            "vadd.f32 s5, s2, s2\n\t"                                     /* 2 * denormal: 0 under FZ, IDC */
+            "vmrs %[fz], fpscr\n\tvmov %[z], s5\n\t"
+            "mov r12, #0\n\tvmsr fpscr, r12\n\t"                          /* back to IEEE defaults: NEON still flushes */
+            "vdup.32 d16, %[den]\n\tvmov.i32 d17, #0\n\tvadd.f32 d18, d16, d17\n\tvmov %[n0], %[n1], d18\n\t"
+            "vdup.32 d19, %[four]\n\tvrecpe.f32 d20, d19\n\tvmov.32 %[re], d20[0]\n\t"
+            "vmsr fpscr, %[save]"
+            : [save] "=&r"(save), [rz] "=&r"(rz), [fz] "=&r"(fz), [q] "=&r"(q), [z] "=&r"(z),
+              [n0] "=&r"(nz[0]), [n1] "=&r"(nz[1]), [re] "=&r"(re)
+            : [one] "r"(fv[0]), [three] "r"(fv[1]), [den] "r"(fv[2]), [four] "r"(fv[3])
+            : "r12", "s0", "s1", "s2", "s3", "s4", "s5", "d16", "d17", "d18", "d19", "d20", "memory");
+        if (q == 0x3eaaaaaau && (rz & 0x10) && z == 0 && (fz & 0x80) && nz[0] == 0 && nz[1] == 0 && re == 0x3e7f8000u)
+            ok |= 128;
+        else failed |= 128;
+    }
 
     char text[256], *t = text;
     const char *hdr = "a32hello: ARM32 code ran on the software WoW64 backend\r\n";

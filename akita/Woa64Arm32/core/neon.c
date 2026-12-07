@@ -15,9 +15,10 @@
  *     VABS/VNEG (integer, F32), VSWP/VTRN/VUZP/VZIP, VMOVN/VQMOVN/VQMOVUN, VSHLL (maximum shift), VRECPE/VRSQRTE
  *     (exact, not the 8-bit hardware estimate), VCVT F32<->S32/U32
  *   VTBL/VTBX
- * Saturation sets FPSCR.QC. F32 lanes use the host's IEEE arithmetic (no flush-to-zero / default NaN).
+ * Saturation sets FPSCR.QC. F32 lanes follow the standard FPSCR value (flush-to-zero, default NaN, nearest).
  */
 #include "arm32int.h"
+#include "fpenv.h"
 
 #define DN(v, b) (((b) << 4) | (v))
 #define FPSCR_QC (1u << 27)
@@ -83,23 +84,112 @@ static uint64_t shift_by(arm32_cpu *cpu, uint64_t x, int sh, unsigned e, int uns
     return (uint64_t)r;
 }
 
-static float recip_sqrt(float x) { return 1.0f / __builtin_sqrtf(x); }
+/* ---------------------------------------------------------------- F32 lanes: the standard FPSCR value
+ * Advanced SIMD floating point ignores FPSCR's mode: denormal inputs and results are flushed to zero (FZ), any NaN
+ * result is the default NaN (DN), rounding is to nearest. fin() / fout() do FZ and DN in software (portable, and
+ * right whatever the host's FZ / DN are); neon_fp_begin() / _end() put the host in that mode when the guest
+ * chose another one for its VFP code. Cumulative flags accumulate in the host (fpenv.h). */
+static uint32_t fbits(float f) { uint32_t u; __builtin_memcpy(&u, &f, 4); return u; }
+static float bitsf(uint32_t u) { float f; __builtin_memcpy(&f, &u, 4); return f; }
+static int fnan(float f) { return f != f; }
+static int fdenorm(uint32_t u) { return !(u & 0x7f800000u) && (u & 0x007fffffu); }
+static float fin(arm32_cpu *cpu, float f)
+{
+    uint32_t u = fbits(f);
+    if (fdenorm(u)) { FPSCR |= FPSCR_IDC; return bitsf(u & 0x80000000u); }
+    return f;
+}
+static float fout(arm32_cpu *cpu, float f)
+{
+    uint32_t u = fbits(f);
+    if (fnan(f)) return bitsf(0x7fc00000u);
+    if (fdenorm(u)) { FPSCR |= FPSCR_UFC; return bitsf(u & 0x80000000u); }
+    return f;
+}
+#define FPSCR_STANDARD 0x03000000u     /* DN FZ, round to nearest */
+static unsigned neon_fp_begin(arm32_cpu *cpu)
+{
+    if ((FPSCR & FPSCR_CTRL) == FPSCR_STANDARD) return 0;
+    host_fp_mode(FPSCR_STANDARD);      /* AArch64: the host does FZ / DN itself (and sets IDC); elsewhere rounding only */
+    return 1;
+}
+static void neon_fp_end(arm32_cpu *cpu, unsigned changed) { if (changed) host_fp_mode(FPSCR); }
 
-static int fcmp_ge(float a, float b) { return a >= b; }
+/* FPMax / FPMin: a NaN operand gives the default NaN; max(+0, -0) = +0, min(+0, -0) = -0 */
+static float fmax_arm(float a, float b)
+{
+    if (fnan(a) || fnan(b)) return bitsf(0x7fc00000u);
+    if (a == b) return bitsf(fbits(a) & fbits(b));
+    return a > b ? a : b;
+}
+static float fmin_arm(float a, float b)
+{
+    if (fnan(a) || fnan(b)) return bitsf(0x7fc00000u);
+    if (a == b) return bitsf(fbits(a) | fbits(b));
+    return a < b ? a : b;
+}
 
-/* VRECPE / VRSQRTE on unsigned fixed point (U0.32): the operand is x / 2^32; results are U0.32 / U2.30 estimates */
+/* VRECPS / VRSQRTS (AArch32 FPRecipStep / FPRSqrtStep; only AArch64's FRECPS / FRSQRTS are fused): the product is
+ * rounded and flushed first; FPRSqrtStep's (3 - p) / 2 is one rounding (FPHalvedSub) */
+static float frecps(arm32_cpu *cpu, float a, float b)
+{
+    if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return 2.0f;
+    return 2.0f - fout(cpu, a * b);
+}
+static float frsqrts(arm32_cpu *cpu, float a, float b)
+{
+    if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return 1.5f;
+    return (float)((3.0 - (double)fout(cpu, a * b)) * 0.5);
+}
+
+/* the hardware's 8-bit estimates (ARM ARM RecipEstimate / RecipSqrtEstimate): a is the operand's top bits,
+ * the result s (256..511) stands for s / 256 */
+static unsigned recip_est(unsigned a)          /* a = 256..511 for 0.5 <= x < 1 */
+{
+    unsigned b = (1u << 19) / (2 * a + 1);
+    return (b + 1) / 2;
+}
+static unsigned rsqrt_est(unsigned a)          /* a = 128..255: x = a/512 (0.25..0.5); 256..511: x = a/512 (0.5..1) */
+{
+    if (a < 256) a = a * 2 + 1;
+    else a = ((a >> 1) + 1) * 4 - 2;           /* drop the bottom bit, units of 1/256 rounded: ((a>>1<<1)+1)*2 */
+    unsigned b = 512;
+    while ((uint64_t)a * (b + 1) * (b + 1) < (1u << 28)) b++;
+    return (b + 1) / 2;
+}
+
+static float frecpe(arm32_cpu *cpu, float f)
+{
+    uint32_t u = fbits(fin(cpu, f)), sign = u & 0x80000000u, exp = (u >> 23) & 0xff;
+    if (fnan(f)) { if (!(u & 0x00400000u)) FPSCR |= 1; return bitsf(0x7fc00000u); }
+    if (exp == 0xff) return bitsf(sign);                                   /* +-inf -> +-0 */
+    if ((u & 0x7fffffffu) == 0) { FPSCR |= 2; return bitsf(sign | 0x7f800000u); }   /* +-0 -> +-inf, DZC */
+    if (exp >= 253) { FPSCR |= FPSCR_UFC; return bitsf(sign); }            /* result would be denormal: FZ */
+    unsigned s = recip_est(256 + ((u >> 15) & 0xff));
+    return bitsf(sign | ((253 - exp) << 23) | ((s & 0xff) << 15));
+}
+static float frsqrte(arm32_cpu *cpu, float f)
+{
+    uint32_t u = fbits(fin(cpu, f)), exp = (u >> 23) & 0xff;
+    if (fnan(f)) { if (!(u & 0x00400000u)) FPSCR |= 1; return bitsf(0x7fc00000u); }
+    if ((u & 0x7fffffffu) == 0) { FPSCR |= 2; return bitsf((u & 0x80000000u) | 0x7f800000u); }
+    if (u & 0x80000000u) { FPSCR |= 1; return bitsf(0x7fc00000u); }        /* negative: invalid */
+    if (exp == 0xff) return 0.0f;                                          /* +inf -> +0 */
+    unsigned s = (exp & 1) ? rsqrt_est(128 + ((u >> 16) & 0x7f))           /* odd biased exponent: 0.25 <= x < 0.5 */
+                           : rsqrt_est(256 + ((u >> 15) & 0xff));          /* even: 0.5 <= x < 1 */
+    return bitsf((((380 - exp) / 2) << 23) | ((s & 0xff) << 15));
+}
+
+/* VRECPE.U32 / VRSQRTE.U32 (UnsignedRecipEstimate / UnsignedRSqrtEstimate) */
 static uint32_t urecpe(uint32_t u)
 {
     if (!(u & 0x80000000u)) return 0xffffffffu;
-    return (uint32_t)(((1ull << 63) / u) >> 0) & 0xffffffffu;           /* (2^32 / x) * 2^31 = 2^63 / u */
+    return recip_est(256 + ((u >> 23) & 0xff)) << 23;
 }
 static uint32_t ursqrte(uint32_t u)
 {
     if (!(u & 0xc0000000u)) return 0xffffffffu;
-    double x = (double)u / 4294967296.0;                                  /* 0.25 .. 1 */
-    double r = 1.0 / __builtin_sqrt(x);                                   /* 1 .. 2, as U1.31 */
-    double o = r * 2147483648.0;
-    return o >= 4294967295.0 ? 0xffffffffu : (uint32_t)o;
+    return rsqrt_est(u >> 23) << 23;
 }
 
 /* ---------------------------------------------------------------- 3 registers, same length */
@@ -118,51 +208,55 @@ static arm32_event three_same(arm32_cpu *cpu, uint32_t a32)
         unsigned sz = BIT(a32, 20), op = BIT(a32, 21);
         if (sz) return ARM32_EV_UNDEFINED;
         unsigned fc = regs * 2;
+        if ((A == 12 && (U || !B)) || (A == 13 && U && B && op) || (A == 14 && ((!B && !U && op) || (B && !U))) ||
+            (A == 15 && B && U))
+            return ARM32_EV_UNDEFINED;
+        if (((A == 13 && U && !B && !op) || (A == 15 && U && !B)) && Q) return ARM32_EV_UNDEFINED;
+        unsigned fpm = neon_fp_begin(cpu);
         if ((A == 13 && U && !B && !op) || (A == 15 && U && !B)) {      /* VPADD / VPMAX / VPMIN (D only) */
-            if (Q) return ARM32_EV_UNDEFINED;
             float p[2];
             for (unsigned i = 0; i < 2; i++) {
                 const vec *s = i ? &y : &x;
-                float a = fl(s, 0), b = fl(s, 1);
-                p[i] = A == 13 ? a + b : (op ? (a < b ? a : b) : (a > b ? a : b));
+                float a = fin(cpu, fl(s, 0)), b = fin(cpu, fl(s, 1));
+                p[i] = fout(cpu, A == 13 ? a + b : (op ? fmin_arm(a, b) : fmax_arm(a, b)));
             }
             setf(&r, 0, p[0]); setf(&r, 1, p[1]);
+            neon_fp_end(cpu, fpm);
             vput(cpu, &r, d, 1);
             return ARM32_EV_NONE;
         }
         for (unsigned i = 0; i < fc; i++) {
-            float a = fl(&x, i), b = fl(&y, i), c = fl(&z, i), o;
+            float a = fin(cpu, fl(&x, i)), b = fin(cpu, fl(&y, i)), o;
+            float c = (A == 12 || (A == 13 && !U && B)) ? fin(cpu, fl(&z, i)) : 0;     /* the accumulator, if read */
             uint32_t mask;
             switch (A) {
             case 12:
-                if (U || !B) return ARM32_EV_UNDEFINED;
                 o = op ? __builtin_fmaf(-a, b, c) : __builtin_fmaf(a, b, c); break;     /* VFMS / VFMA */
             case 13:
                 if (!U && !B) o = op ? a - b : a + b;                                    /* VADD / VSUB */
-                else if (U && !B) o = __builtin_fabsf(a - b);                            /* VABD */
-                else if (!U && B) o = op ? c - a * b : c + a * b;                        /* VMLS / VMLA */
-                else { if (op) return ARM32_EV_UNDEFINED; o = a * b; }                   /* VMUL */
+                else if (U && !B) o = __builtin_fabsf(fout(cpu, a - b));                 /* VABD */
+                else if (!U && B) {                                                      /* VMLS / VMLA: rounded product */
+                    float p = fout(cpu, a * b);
+                    o = op ? c - p : c + p;
+                } else o = a * b;                                                        /* VMUL */
                 break;
             case 14:
                 if (!B) {
-                    if (!U && !op) mask = a == b;                                        /* VCEQ */
-                    else if (U && !op) mask = fcmp_ge(a, b);                             /* VCGE */
-                    else if (U && op) mask = a > b;                                      /* VCGT */
-                    else return ARM32_EV_UNDEFINED;
-                } else {
-                    if (!U) return ARM32_EV_UNDEFINED;
+                    if (!U) mask = a == b;                                               /* VCEQ */
+                    else if (!op) mask = a >= b;                                         /* VCGE */
+                    else mask = a > b;                                                   /* VCGT */
+                } else
                     mask = op ? __builtin_fabsf(a) > __builtin_fabsf(b)                 /* VACGT */
                               : __builtin_fabsf(a) >= __builtin_fabsf(b);               /* VACGE */
-                }
                 setl(&r, i, 4, mask ? 0xffffffffu : 0);
                 continue;
             default:                                                                     /* 15 */
-                if (!B) o = op ? (a < b ? a : b) : (a > b ? a : b);                      /* VMIN / VMAX */
-                else if (!U) o = op ? (3.0f - a * b) / 2.0f : 2.0f - a * b;              /* VRSQRTS / VRECPS */
-                else return ARM32_EV_UNDEFINED;
+                if (!B) o = op ? fmin_arm(a, b) : fmax_arm(a, b);                        /* VMIN / VMAX */
+                else o = op ? frsqrts(cpu, a, b) : frecps(cpu, a, b);                    /* VRSQRTS / VRECPS */
             }
-            setf(&r, i, o);
+            setf(&r, i, fout(cpu, o));
         }
+        neon_fp_end(cpu, fpm);
         vput(cpu, &r, d, regs);
         return ARM32_EV_NONE;
     }
@@ -256,19 +350,23 @@ static arm32_event two_shift(arm32_cpu *cpu, uint32_t a32)
         if (Q && ((d | m) & 1)) return ARM32_EV_UNDEFINED;
         unsigned frac = 64 - imm6, tofixed = BIT(a32, 8);
         vget(cpu, &x, m, regs); r = x;
+        unsigned fpm = neon_fp_begin(cpu);
         for (unsigned i = 0; i < regs * 2; i++) {
             if (!tofixed) {
                 double v = U ? (double)(uint32_t)ul(&x, i, 4) : (double)(int32_t)ul(&x, i, 4);
                 setf(&r, i, (float)(v / (double)(1ull << frac)));
-            } else {
-                double v = (double)fl(&x, i) * (double)(1ull << frac);
+            } else {                                      /* round towards zero, saturating (IOC) */
+                double v = (double)fin(cpu, fl(&x, i)) * (double)(1ull << frac), t = __builtin_trunc(v);
+                double lo = U ? 0.0 : -2147483648.0, hi = U ? 4294967295.0 : 2147483647.0;
                 uint64_t o;
-                if (v != v) o = 0;
-                else if (U) o = v <= 0 ? 0 : v >= 4294967295.0 ? 0xffffffffu : (uint32_t)v;
-                else o = v <= -2147483648.0 ? 0x80000000u : v >= 2147483647.0 ? 0x7fffffffu : (uint32_t)(int32_t)v;
+                if (v != v) { o = 0; FPSCR |= 1; }
+                else if (t < lo) { o = U ? 0 : 0x80000000u; FPSCR |= 1; }
+                else if (t > hi) { o = U ? 0xffffffffu : 0x7fffffffu; FPSCR |= 1; }
+                else { o = U ? (uint32_t)t : (uint32_t)(int32_t)t; if (t != v) FPSCR |= 0x10; }
                 setl(&r, i, 4, o);
             }
         }
+        neon_fp_end(cpu, fpm);
         vput(cpu, &r, d, regs);
         return ARM32_EV_NONE;
     }
@@ -448,12 +546,12 @@ static arm32_event two_scalar(arm32_cpu *cpu, uint32_t a32)
         switch (A & ~1u) {
         case 0: case 4: case 8:
             if (F) {
-                float fa = fl(&x, i), fb, fc = fl(&z, i), fo;
-                uint32_t sb = (uint32_t)s;
                 if (e != 4) return ARM32_EV_UNDEFINED;
-                __builtin_memcpy(&fb, &sb, 4);
-                fo = A >= 8 ? fa * fb : A >= 4 ? fc - fa * fb : fc + fa * fb;
-                setf(&r, i, fo);
+                unsigned fpm = neon_fp_begin(cpu);
+                float fa = fin(cpu, fl(&x, i)), fb = fin(cpu, bitsf((uint32_t)s)), fc = A >= 8 ? 0 : fin(cpu, fl(&z, i));
+                float p = fout(cpu, fa * fb);
+                setf(&r, i, A >= 8 ? p : fout(cpu, A >= 4 ? fc - p : fc + p));
+                neon_fp_end(cpu, fpm);
                 continue;
             }
             o = A >= 8 ? a * s : A >= 4 ? c - a * s : c + a * s;          /* VMUL / VMLS / VMLA */
@@ -555,7 +653,7 @@ static arm32_event two_misc(arm32_cpu *cpu, uint32_t a32)
         for (unsigned i = 0; i < cnt; i++) {
             uint64_t o;
             if (F) {
-                float f = fl(&x, i);
+                float f = op < 6 ? fin(cpu, fl(&x, i)) : fl(&x, i);   /* VABS / VNEG only touch the sign */
                 int t;
                 switch (op) {
                 case 0: t = f > 0; break; case 1: t = f >= 0; break; case 2: t = f == 0; break;
@@ -614,26 +712,36 @@ static arm32_event two_misc(arm32_cpu *cpu, uint32_t a32)
     }
 
     /* A == 3: VRECPE / VRSQRTE / VCVT F32<->integer */
-    if (e != 4) return ARM32_EV_UNDEFINED;
+    if (e != 4 || (B >> 3) < 2) return ARM32_EV_UNDEFINED;
+    unsigned fpm = neon_fp_begin(cpu);
     for (unsigned i = 0; i < cnt; i++) {
         uint32_t u = (uint32_t)ul(&x, i, 4);
         float f = fl(&x, i);
         if ((B >> 3) == 2) {                              /* 10xxx: VRECPE / VRSQRTE, bit 8 = F, bit 7 = rsqrt */
             unsigned F = BIT(a32, 8), rs = BIT(a32, 7);
-            if (F) { setf(&r, i, rs ? recip_sqrt(f) : 1.0f / f); continue; }
+            if (F) { setf(&r, i, rs ? frsqrte(cpu, f) : frecpe(cpu, f)); continue; }
             setl(&r, i, 4, rs ? ursqrte(u) : urecpe(u));
-        } else if ((B >> 3) == 3) {                       /* 11xxx: VCVT, bits 8:7 = op */
+        } else {                                          /* 11xxx: VCVT, bits 8:7 = op */
             unsigned op = BITS(a32, 8, 7);
             uint64_t o;
+            if (op >= 2) f = fin(cpu, f);
             switch (op) {
             case 0: setf(&r, i, (float)(int32_t)u); continue;
             case 1: setf(&r, i, (float)u); continue;
-            case 2: o = f != f ? 0 : f <= -2147483648.0f ? 0x80000000u : f >= 2147483647.0f ? 0x7fffffffu : (uint32_t)(int32_t)f; break;
-            default: o = f != f ? 0 : f <= 0 ? 0 : f >= 4294967295.0f ? 0xffffffffu : (uint32_t)f; break;
+            default: {                                    /* to S32 / U32, round towards zero, saturating (IOC) */
+                float t = __builtin_truncf(f);
+                double lo = op == 2 ? -2147483648.0 : 0.0, hi = op == 2 ? 2147483647.0 : 4294967295.0;
+                if (f != f) { o = 0; FPSCR |= 1; }
+                else if (t < lo) { o = op == 2 ? 0x80000000u : 0; FPSCR |= 1; }
+                else if (t > hi) { o = op == 2 ? 0x7fffffffu : 0xffffffffu; FPSCR |= 1; }
+                else { o = op == 2 ? (uint32_t)(int32_t)t : (uint32_t)t; if (t != f) FPSCR |= 0x10; }
+                break;
+            }
             }
             setl(&r, i, 4, o);
-        } else return ARM32_EV_UNDEFINED;
+        }
     }
+    neon_fp_end(cpu, fpm);
     vput(cpu, &r, d, regs);
     return ARM32_EV_NONE;
 }

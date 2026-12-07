@@ -12,7 +12,7 @@ CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/vfp.
 if [ "$1" = test ]; then
     T=$(mktemp -d)
     (cd "$ROOT/tests" && python3 -I gen_cases.py)
-    ${CC:-cc} -O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -std=gnu11 -I"$ROOT/core" -o "$T/arm32test" \
+    ${CC:-cc} -O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -ffp-contract=off -frounding-math -std=gnu11 -I"$ROOT/core" -o "$T/arm32test" \
         $CORE "$ROOT/tests/test_main.c" "$ROOT/tests/test_ntdll.c" -lm
     "$T/arm32test"
     [ -n "$2" ] && "$T/arm32test" ntdll "$2"
@@ -28,7 +28,7 @@ trap 'rm -rf "$B"' EXIT
 # the backend: ARM64, ntdll + wow64 only
 llvm-dlltool -m arm64 -d "$ROOT/backend/ntdll.def" -l "$B/ntdll64.lib"
 llvm-dlltool -m arm64 -d "$ROOT/backend/wow64.def" -l "$B/wow64.lib"
-F64="--target=aarch64-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-math-errno
+F64="--target=aarch64-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-math-errno -ffp-contract=off -frounding-math
      -fno-builtin -fasynchronous-unwind-tables -Wall -Wno-unused-function -D_ARM64_ -I$ROOT/core"
 objs=""
 for f in $CORE "$ROOT/backend/btcpu.c" "$ROOT/backend/crt.c"; do

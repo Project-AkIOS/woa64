@@ -1,5 +1,6 @@
 /* Run loop and Thumb fetch / IT handling. Licence: MIT. */
 #include "arm32int.h"
+#include "fpenv.h"
 
 uint8_t *arm32_membase;
 
@@ -57,13 +58,32 @@ arm32_event arm32_step(arm32_cpu *cpu)
     return ARM32_EV_NONE;
 }
 
+/* the host FPU in the guest's FPSCR mode, flags clear (fpenv.h) */
+void arm32_fp_enter(arm32_cpu *cpu)
+{
+    host_fp_clear();
+    host_fp_mode(FPSCR);
+}
+
+/* the host's cumulative flags into FPSCR, the host back in its own (default) mode */
+void arm32_fp_leave(arm32_cpu *cpu)
+{
+    FPSCR |= host_fp_flags();
+    host_fp_mode(0);
+    host_fp_clear();
+}
+
 arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns)
 {
+    arm32_event ev = ARM32_EV_LIMIT;
     /* normalise: Windows keeps the Thumb bit in Pc as well as in Cpsr.T */
     if (R(15) & 1) { CPSR |= CPSR_T; R(15) &= ~1u; }
+    arm32_fp_enter(cpu);
     for (uint64_t n = 0; !max_insns || n < max_insns; n++) {
-        arm32_event ev = arm32_step(cpu);
-        if (ev != ARM32_EV_NONE) return ev;
+        ev = arm32_step(cpu);
+        if (ev != ARM32_EV_NONE) break;
     }
-    return ARM32_EV_LIMIT;
+    if (ev == ARM32_EV_NONE) ev = ARM32_EV_LIMIT;
+    arm32_fp_leave(cpu);
+    return ev;
 }

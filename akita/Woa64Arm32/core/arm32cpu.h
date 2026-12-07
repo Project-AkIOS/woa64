@@ -88,8 +88,12 @@ extern uint8_t *arm32_membase;
 /* Run until an event or until max_insns instructions have retired (0 = unlimited). */
 arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns);
 
-/* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). */
+/* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). Callers of arm32_step bracket it with
+ * arm32_fp_enter / arm32_fp_leave (arm32_run does): the host FPU runs in the guest's FPSCR mode in between, and its
+ * cumulative flags are FPSCR's. A host fault that leaves arm32_run early must call arm32_fp_leave itself. */
 arm32_event arm32_step(arm32_cpu *cpu);
+void arm32_fp_enter(arm32_cpu *cpu);
+void arm32_fp_leave(arm32_cpu *cpu);
 
 #ifdef __cplusplus
 }

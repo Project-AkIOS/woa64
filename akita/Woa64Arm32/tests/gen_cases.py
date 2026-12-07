@@ -23,9 +23,9 @@ OBJCOPY = os.environ.get('LLVM_OBJCOPY', 'llvm-objcopy')
 TRIPLE = ['-triple=thumbv7a-none-eabi', '-mattr=+vfp4,+neon,+hwdiv,+v8,+crypto,+crc']
 
 def parse_val(k, v):
-    if k[0] == 's' and v.endswith('f'):
+    if k[0] == "s" and v.endswith("f") and not v.lower().startswith("0x"):
         return struct.unpack('<I', struct.pack('<f', float(v[:-1])))[0]
-    if k[0] == 'd' and v.endswith('d'):
+    if k[0] == "d" and v.endswith("d") and not v.lower().startswith("0x"):
         return struct.unpack('<Q', struct.pack('<d', float(v[:-1])))[0]
     return int(v, 0)
 

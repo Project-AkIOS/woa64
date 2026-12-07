@@ -173,7 +173,9 @@ vqdmulh       | d0=0x40000000 d1=0x40000000 | vqdmulh.s32 d2, d0, d1 ; vqdmull.s
 vsli_vqshl    | d0=0x0000000f d1=0x000000f0 d2=0x7f | vsli.32 d1, d0, #8 ; vqshl.s8 d3, d2, #1 ; vqshlu.s8 d4, d2, #1 | d1=0x00000ff0 d3=0x7f d4=0xfe
 vshll_max     | d0=0x0201               | vshll.u8 q1, d0, #8 ; vshll.u8 q2, d0, #3 | d2=0x0000000002000100 d3=0 d4=0x0000000000100008 d5=0
 vaddhn        | d0=0x0000000012345678 d1=0 d2=0x0000000000010000 d3=0 | vaddhn.i32 d4, q0, q1 | d4=0x00000000000001235
-vrecpe_f32    | s0=4.0f s1=0.25f        | vrecpe.f32 d1, d0 ; vrsqrte.f32 d2, d0 ; vrecps.f32 d3, d0, d0 | s2=0.25f s3=4.0f s4=0.5f s5=2.0f s6=-14.0f s7=1.9375f
+vrecpe_f32    | s0=4.0f s1=0.25f        | vrecpe.f32 d1, d0 ; vrsqrte.f32 d2, d0 ; vrecps.f32 d3, d0, d0 | s2=0x3e7f8000 s3=0x407f8000 s4=0x3eff8000 s5=0x3fff8000 s6=-14.0f s7=1.9375f
+vrecpe_u32    | s0=0x80000000 s1=0xc1234567 s8=0x7f400000 s9=0x00400000 | vrecpe.u32 d1, d0 ; vrsqrte.u32 d2, d0 ; vrecpe.f32 d3, d4 ; vrsqrte.f32 d5, d4 | s2=0xff800000 s3=0xa9800000 s4=0xb4800000 s5=0x93000000 s6=0 s7=0x7f800000 s10=0x1f938000 s11=0x7f800000
+vmax_nan      | s0=0x40000000 s1=0x7fffffff s8=0x80000000 s9=0x7f800001 s10=0 s11=0x3f800000 | vrsqrte.u32 d1, d0 ; vmax.f32 d2, d4, d5 ; vmin.f32 d3, d4, d5 | s2=0xff800000 s3=0xb5000000 s4=0 s5=0x7fc00000 s6=0x80000000 s7=0x7fc00000
 # ---------------- NEON with bits 11:8 = 1111 and U = 1 (used to be taken for coprocessor 15) ----------------
 vpmin_f32     | d0=0xc00000003f800000 d1=0x3f00000040400000 | vpmin.f32 d2, d0, d1 ; vpmax.f32 d3, d0, d1 | d2=0x3f000000c0000000 d3=0x404000003f800000
 vcvt_u32_fix  | d5=0x401000003fc00000   | vcvt.u32.f32 d4, d5, #4          | d4=0x0000002400000018

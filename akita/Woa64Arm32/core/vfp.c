@@ -10,6 +10,7 @@
  * FPSCR exception flags/trap emulation beyond comparison flags, flush-to-zero, default-NaN mode.
  */
 #include "arm32int.h"
+#include "fpenv.h"
 /* math via compiler builtins (lowered to FRINT*, FSQRT, FMADD with -fno-math-errno) */
 #define nearbyint __builtin_nearbyint
 #define ceil __builtin_ceil
@@ -44,28 +45,40 @@ static void fp_compare(arm32_cpu *cpu, double a, double b)
     FPSCR = (FPSCR & 0x0fffffffu) | (f << 28);
 }
 
-static int64_t round_mode_apply(double v, unsigned rmode)
+/* stays in double: (int64_t)trunc(v) would fold into one truncating conversion, which raises inexact */
+static double round_mode_apply(double v, unsigned rmode)
 {
     switch (rmode) {
-    case 0: return (int64_t)nearbyint(v);    /* host default is round-to-nearest-even */
-    case 1: return (int64_t)ceil(v);
-    case 2: return (int64_t)floor(v);
-    default: return (int64_t)trunc(v);
+    case 0: return nearbyint(v);             /* the host rounds to nearest-even in this mode */
+    case 1: return ceil(v);
+    case 2: return floor(v);
+    default: return trunc(v);
     }
 }
 
-static uint32_t fp_to_int(double v, int is_signed, unsigned rmode)
+/* FPToFixed: round in rmode, saturate to a bits-wide integer; NaN and saturation raise IOC, an in-range inexact result
+ * IXC (the flags are set here, not left to the host's conversions) */
+static uint32_t fp_to_int(arm32_cpu *cpu, double v, int is_signed, unsigned rmode, unsigned bits)
 {
-    if (v != v) return 0;
-    double r = (double)round_mode_apply(v, rmode);
-    if (is_signed) {
-        if (v >= 2147483648.0) return 0x7fffffff;
-        if (v <= -2147483649.0) return 0x80000000;
-        return (uint32_t)(int32_t)r;
-    }
-    if (v >= 4294967296.0) return 0xffffffff;
-    if (r <= 0) return 0;
-    return (uint32_t)r;
+    double hi = is_signed ? (double)((1ull << (bits - 1)) - 1) : (double)((1ull << bits) - 1);
+    double lo = is_signed ? -(double)(1ull << (bits - 1)) : 0.0;
+    if (v != v) { FPSCR |= 1; return 0; }
+    double r = round_mode_apply(v, rmode);
+    if (r > hi) { FPSCR |= 1; return (uint32_t)(int64_t)hi; }
+    if (r < lo) { FPSCR |= 1; return (uint32_t)(int64_t)lo; }
+    if (r != v) FPSCR |= 0x10;
+    return (uint32_t)(int64_t)r;
+}
+
+/* a conversion's source operand: with FPSCR.FZ a denormal reads as zero and raises IDC (the AArch64 host does that by
+ * itself when it widens a single; the fixed-point path and other hosts need it here) */
+static double cvt_src(arm32_cpu *cpu, unsigned dbl, unsigned r)
+{
+    int den;
+    if (dbl) { uint64_t b = cpu->ctx->D[r]; den = !(b & 0x7ff0000000000000ull) && (b & 0x000fffffffffffffull); }
+    else     { uint32_t b = *sreg(cpu, r);  den = !(b & 0x7f800000u) && (b & 0x007fffffu); }
+    if (den && (FPSCR & (1u << 24))) { FPSCR |= FPSCR_IDC; return 0.0; }
+    return dbl ? getD(cpu, r) : (double)getS(cpu, r);
 }
 
 /* VFP data processing (A7.5, Table A7-16) */
@@ -156,7 +169,7 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
     case 12: case 13: {                          /* VCVT fp -> int; destination single */
         unsigned sdn = SNUM(vd, D);
         unsigned rmode = BIT(insn, 7) ? 3 : BITS(FPSCR, 23, 22);
-        *sreg(cpu, sdn) = fp_to_int(GET(m), opc2 == 13, rmode);
+        *sreg(cpu, sdn) = fp_to_int(cpu, cvt_src(cpu, dbl, m), opc2 == 13, rmode, 32);
         return ARM32_EV_NONE;
     }
     case 10: case 11: case 14: case 15: {        /* VCVT fixed-point <-> fp (in place) */
@@ -167,14 +180,8 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
         if (frac < 0) return ARM32_EV_UNDEFINED;
         double scale = pow2i(frac);
         if (to_fixed) {
-            double v = GET(d) * scale;
-            uint32_t r;
-            if (size == 16) {
-                int64_t t = (int64_t)trunc(v);
-                if (uns) t = t < 0 ? 0 : t > 0xffff ? 0xffff : t;
-                else     t = t < -32768 ? -32768 : t > 32767 ? 32767 : t;
-                r = (uint32_t)(uns ? (uint32_t)t : (uint32_t)(int32_t)(int16_t)t);
-            } else r = fp_to_int(v, !uns, 3);
+            double v = cvt_src(cpu, dbl, d) * scale;
+            uint32_t r = fp_to_int(cpu, v, !uns, 3, size);
             if (dbl) cpu->ctx->D[d] = r; else *sreg(cpu, d) = r;   /* lower word, upper zero */
         } else {
             uint32_t x = dbl ? (uint32_t)cpu->ctx->D[d] : *sreg(cpu, d);
@@ -502,7 +509,7 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
             unsigned reg = BITS(insn, 19, 16);
             if (l) {
                 uint32_t v;
-                if (reg == 1) v = FPSCR;
+                if (reg == 1) { FPSCR |= host_fp_flags(); v = FPSCR; }   /* the host holds the cumulative flags */
                 else if (reg == 0) v = 0x410330c0u;           /* FPSID: VFPv3 (informational) */
                 else if (reg == 6) v = 0x11111111u;           /* MVFR1 */
                 else if (reg == 7) v = 0x10110222u;           /* MVFR0 */
@@ -511,7 +518,9 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
                 else R(rt) = v;
             } else {
                 if (reg != 1) return ARM32_EV_UNDEFINED;
-                FPSCR = R(rt);
+                FPSCR = R(rt);                                /* its flags as written, its mode to the host */
+                host_fp_clear();
+                host_fp_mode(FPSCR);
             }
             return ARM32_EV_NONE;
         }
