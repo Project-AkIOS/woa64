@@ -11,12 +11,12 @@
     <!-- The shell's UI framework (UIXMobile.dll) names its asset DLLs after the screen size and knows a fixed list
          of sizes; anything else, akita's 1080x2400 included, becomes "480x800", whose assets no image has
          (dwm.exe: "Resource not found: res://ShellChromeAssets480x800!Constants.uix"). These two values are its
-         own override: lay out for 1080x1920, the resolution whose assets the image carries (OEMInput). -->
+         own override: lay out for 1440x2560, the resolution whose assets the image carries (OEMInput). -->
     <OSComponent>
       <RegKeys>
         <RegKey KeyName="$(hklm.software)\Microsoft\UIX">
-          <RegValue Name="ResolutionOverrideWidth" Type="REG_DWORD" Value="00000438"/>
-          <RegValue Name="ResolutionOverrideHeight" Type="REG_DWORD" Value="00000780"/>
+          <RegValue Name="ResolutionOverrideWidth" Type="REG_DWORD" Value="000005A0"/>
+          <RegValue Name="ResolutionOverrideHeight" Type="REG_DWORD" Value="00000A00"/>
         </RegKey>
         <!-- The shell (ShellChrome.dll in dwm.exe) watches the lock screen's glance settings under this key and
              opens it with RegCreateKeyEx. No kit package provides the key and dwm may not create keys here, so

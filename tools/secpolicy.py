@@ -185,7 +185,7 @@ def dsm(kit, oeminput, out, fms):
         x = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<Package xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate">', '  <Identity>',
              '    <Owner>AkiWP</Owner>', '    <Component>%s</Component>' % device,
-             '    <SubComponent>%s</SubComponent>' % sub, '    <Version Major="10" Minor="0" QFE="14901" Build="0" />',
+             '    <SubComponent>%s</SubComponent>' % sub, '    <Version Major="10" Minor="0" QFE="15254" Build="0" />',
              '  </Identity>', '  <ReleaseType>Production</ReleaseType>', '  <OwnerType>OEM</OwnerType>',
              '  <BuildType>Retail</BuildType>', '  <CpuType>ARM64</CpuType>', '  <Platform>%s</Platform>' % device,
              '  <Partition>MainOS</Partition>', '  <IsRemoval>false</IsRemoval>',

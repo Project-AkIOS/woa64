@@ -2,7 +2,7 @@
 <!-- ImageApp's input for akita's test image. ak fills in @NOGUEST_FM@ (the kit's MSOptionalFeatures FM without the
      ARM32 guest packages) and @BSP_FM@ (akitaFM.xml after FeatureMerger). -->
 <OEMInput xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate">
-  <Description>akita Windows 10 Mobile 14901 test image</Description>
+  <Description>akita Windows 10 Mobile 15254 test image</Description>
   <SOC>TENSOR_G3</SOC>
   <Device>akita</Device>
   <ReleaseType>Test</ReleaseType>
@@ -14,24 +14,23 @@
   </SupportedLanguages>
   <BootUILanguage>en-US</BootUILanguage>
   <BootLocale>en-US</BootLocale>
-  <Resolutions><Resolution>1080x1920</Resolution></Resolutions>
+  <Resolutions><Resolution>1440x2560</Resolution></Resolutions>
   <AdditionalFMs>
     <AdditionalFM>@NOGUEST_FM@</AdditionalFM>
     <AdditionalFM>@BSP_FM@</AdditionalFM>
   </AdditionalFMs>
   <Features>
     <Microsoft>
-      <Feature>PRODUCTION</Feature>
+      <Feature>SELFHOST</Feature>
+      <Feature>TEST_ENABLE_DISK_IDLE</Feature>
       <Feature>PRODUCTION_CORE</Feature>
       <Feature>CODEINTEGRITY_TEST</Feature>
       <Feature>PRERELEASE_PROTECTED</Feature>
-      <Feature>TEST_DISABLE_DISK_IDLE</Feature>
       <Feature>COMMSMESSAGINGGLOBAL</Feature>
       <Feature>COMMSENHANCEMENTGLOBAL</Feature>
       <Feature>RETAILDEMOCONTENT_NEUTRAL</Feature>
       <Feature>RETAILDEMOCONTENT_EN-US</Feature>
       <Feature>RELEASE_TEST</Feature>
-      <Feature>IMGFAKEMODEM</Feature>
       <Feature>SOCPRODTEST_HSTI</Feature>
       <Feature>STANDARD_FEATURE_1</Feature>
     </Microsoft>
