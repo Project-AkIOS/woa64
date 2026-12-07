@@ -60,6 +60,7 @@ typedef enum arm32_event {
     ARM32_EV_BKPT,       /* BKPT #imm; PC = the BKPT */
     ARM32_EV_UNDEFINED,  /* undecodable/unimplemented instruction; PC = it; cpu->event_insn */
     ARM32_EV_LIMIT,      /* instruction budget exhausted */
+    ARM32_EV_INTERRUPT,  /* *cpu->interrupt was non-zero at an instruction boundary; PC = the next instruction */
 } arm32_event;
 
 typedef struct arm32_cpu {
@@ -81,6 +82,9 @@ typedef struct arm32_cpu {
     uint64_t (*read_timer)(struct arm32_cpu *);
     uint32_t cntfrq;
     uint32_t pmselr;            /* PMU event counter selection (reads back) */
+    /* optional: polled before every instruction; non-zero makes arm32_run return ARM32_EV_INTERRUPT with the context
+     * complete and consistent (another thread wants this one stopped between instructions) */
+    const volatile uint64_t *interrupt;
 } arm32_cpu;
 
 extern uint8_t *arm32_membase;

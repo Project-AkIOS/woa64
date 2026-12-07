@@ -3,3 +3,4 @@ EXPORTS
   Wow64SystemServiceEx
   Wow64PassExceptionToGuest
   Wow64IsStackExtentsCheckEnforced
+  Wow64NotifyUnsimulateComplete

@@ -8,3 +8,4 @@ EXPORTS
   BTCpuFlushInstructionCache
   BTCpuIsProcessorFeaturePresent
   BTCpuSetContext
+  BTCpuSuspendLocalThread

@@ -67,11 +67,13 @@ __declspec(dllimport) NTSTATUS NtDelayExecution(BOOLEAN Alertable, long long *In
 __declspec(dllimport) NTSTATUS Wow64SystemServiceEx(ULONG Service, ULONG *Args);
 __declspec(dllimport) void Wow64PassExceptionToGuest(EXCEPTION_POINTERS *);
 __declspec(dllimport) BOOLEAN Wow64IsStackExtentsCheckEnforced(void);
+__declspec(dllimport) void Wow64NotifyUnsimulateComplete(void);
 
 /* ---- TEB access ---- */
 #define TEB64_TLS_CPURESERVED   0x1488      /* TlsSlots[1] */
 #define TEB64_TLS_INSIMULATION  0x1490      /* TlsSlots[2] */
 #define TEB64_TLS_WOW64INFO     0x14d0      /* TlsSlots[10] */
+#define TEB64_TLS_UNSIMULATE    0x1508      /* TlsSlots[17]: a suspender's {event, ...} while it waits for us */
 #define TEB64_WOWTEBOFFSET      0x180c
 
 static inline unsigned char *teb64(void)
@@ -132,7 +134,11 @@ NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
         info = (unsigned char *)(ULONG64)*(ULONG *)(tt + 0xe38);
     else
         info = *(unsigned char **)(tt + TEB64_TLS_WOW64INFO);
-    *(ULONG *)(info + 4) |= 1;
+    /* CpuFlags: 1 as wowarmhw; 2 = a software CPU (as xtajit), so that suspending one of our threads (ntdll
+     * RtlWow64SuspendThreadEx -> wow64!Wow64SuspendLocalThread -> BTCpuSuspendLocalThread) waits until the thread
+     * has stopped between two guest instructions, and Get/SetThreadContext from another thread see and change a
+     * complete context. For an ARM guest wow64's other uses of the flag are harmless (checked in 15254). */
+    *(ULONG *)(info + 4) |= 1 | 2;
     *CpuReservedSize = 4;   /* per-thread data is unused; the interpreter state lives in BTCpuSimulate */
     return STATUS_SUCCESS;
 }
@@ -151,6 +157,18 @@ ULONG BTCpuGetBopCode(void) { return 0; }
 BOOLEAN BTCpuIsProcessorFeaturePresent(ULONG Feature)
 {
     return RtlIsProcessorFeaturePresent(Feature);
+}
+
+/*
+ * Called by wow64!Wow64SuspendLocalThread in the suspending thread while Thread is suspended inside the interpreter
+ * (TLS slot 2 == 1). With Wait, wow64 has stored its {event, ...} in Thread's TLS slot 17 and resumes Thread until
+ * Thread calls Wow64NotifyUnsimulateComplete. Nothing to do here: arm32_run polls that slot before every instruction
+ * (cpu.interrupt) and run_guest makes the call, so Thread parks between two instructions with its CPU area complete.
+ */
+NTSTATUS BTCpuSuspendLocalThread(HANDLE Thread, void *Context, void *CpuPrivate, ULONG Wait)
+{
+    (void)Thread; (void)Context; (void)CpuPrivate; (void)Wait;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS BTCpuFlushInstructionCache(HANDLE Process, void *Base, ULONG Length, ULONG Reason)
@@ -249,6 +267,17 @@ __declspec(noinline) static arm32_event run_guest(arm32_cpu *cpu)
     set_in_simulation(1);
     arm32_event ev = arm32_run(cpu, 0);
     set_in_simulation(0);
+    /* A suspender saw us in simulation and waits (TLS slot 17): we are between instructions now, so report it.
+     * This parks the thread until the suspender has suspended it again and alerted it. Whatever event ended the
+     * run, the CPU area is the whole guest state, which another thread may have changed meanwhile (SetThreadContext):
+     * so drop the event and run again from the context as it is now. That is exact because an event leaves PC on
+     * the UDF / SVC / BKPT / undefined instruction with nothing done yet, so it simply raises the event again.
+     * Checked after slot 2 is clear so a suspender that saw 1 always gets the call. */
+    if (*(volatile ULONG64 *)(teb64() + TEB64_TLS_UNSIMULATE)) {
+        Wow64NotifyUnsimulateComplete();
+        cpu->excl_size = 0;
+        return ARM32_EV_INTERRUPT;
+    }
     return ev;
 }
 
@@ -266,6 +295,7 @@ void BTCpuSimulate(void)
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
         cpu.cntfrq = (uint32_t)f;
     }
+    cpu.interrupt = (const volatile uint64_t *)(teb64() + TEB64_TLS_UNSIMULATE);
 
     for (;;) {
         arm32_event ev = ARM32_EV_NONE;
@@ -312,6 +342,8 @@ void BTCpuSimulate(void)
                 raise_guest(ctx, STATUS_ILLEGAL_INSTRUCTION, 0, 0);
                 break;
             }
+            break;
+        case ARM32_EV_INTERRUPT:    /* parked for a suspender (run_guest); continue from the context as it is */
             break;
         case ARM32_EV_BKPT:
             raise_guest(ctx, STATUS_BREAKPOINT, 1, 0);
