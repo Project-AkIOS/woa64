@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Buttons: the power and volume keys (ACPI\AKWP0005) as a HID device, through the Virtual HID Framework (vhf.sys). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Buttons">
+  <Components>
+    <Driver InfSource="Woa64Buttons\Woa64Buttons.inf">
+      <Reference Source="Woa64Buttons\Woa64Buttons.sys"/>
+      <Files>
+        <File Source="Woa64Buttons\Woa64Buttons.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>

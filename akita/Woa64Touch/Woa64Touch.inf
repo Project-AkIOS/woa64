@@ -1,0 +1,70 @@
+;
+; Woa64Touch: touch screen (Goodix GT9895 on SPI) of the Google Pixel 8a (Tensor G3) as a HID touch screen (KMDF, Virtual HID Framework)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Touch.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Touch.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Touch.DeviceDesc% = Woa64Touch_Inst, ACPI\AKWP0004
+
+[Woa64Touch_Inst.NT]
+CopyFiles = Woa64Touch_Files
+
+[Woa64Touch_Files]
+Woa64Touch.sys
+
+; vhf.sys under this driver: the reports go up through it to hidclass
+[Woa64Touch_Inst.NT.HW]
+AddReg = Woa64Touch_Filters
+
+[Woa64Touch_Filters]
+HKR,, "LowerFilters", 0x00010008, "vhf"
+
+[Woa64Touch_Inst.NT.Services]
+AddService = Woa64Touch, 0x00000002, Woa64Touch_Service
+
+[Woa64Touch_Service]
+DisplayName    = %Woa64Touch.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\Woa64Touch.sys
+AddReg         = Woa64Touch_Parameters
+
+; bring-up: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor
+[Woa64Touch_Parameters]
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+
+[Woa64Touch_Inst.NT.Wdf]
+KmdfService = Woa64Touch, Woa64Touch_WdfSect
+
+[Woa64Touch_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider                = "Akita WoA"
+Manufacturer            = "Google"
+DiskName                = "Woa64Touch installation disk"
+Woa64Touch.DeviceDesc = "Touch screen (Pixel 8a, Goodix GT9895)"
+Woa64Touch.SvcDesc    = "Pixel 8a touch screen"
+REG_DWORD               = 0x00010001

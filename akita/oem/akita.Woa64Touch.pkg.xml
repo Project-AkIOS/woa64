@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Touch: the Goodix GT9895 touch screen (ACPI\AKWP0004) as a HID touch screen, through the Virtual HID Framework (vhf.sys). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Touch">
+  <Components>
+    <Driver InfSource="Woa64Touch\Woa64Touch.inf">
+      <Reference Source="Woa64Touch\Woa64Touch.sys"/>
+      <Files>
+        <File Source="Woa64Touch\Woa64Touch.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>

@@ -9,6 +9,8 @@
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Ril.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Arm32.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Ufs.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Buttons.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Touch.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64SecPolicy.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64GuestData.spkg"/>
   </BasePackages>
