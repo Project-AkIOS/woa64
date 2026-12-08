@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64TileMigration: marks the PackageManager -> TileDataLayer tile migration (PacManMigrator.dll,
+     PMToTDLMigrator, run by StateRepository in svchost -k WPTCBCritical) as done. A freshly flashed image has no
+     earlier tile data to migrate, but the image never has the DataMigration key, and the migrator only opens it
+     (RegOpenKeyEx), so it cannot record "Completed" and runs again every boot. MigrateTileForApp ignores a failed
+     tile create and passes the NULL tile on (access violation at PacManMigrator+8beb8), which kills the critical
+     WPTCBCritical host: BUGCHECK 0xEF (boots r32, r37). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64TileMigration">
+  <Components>
+    <OSComponent>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.software)\Microsoft\TileDataModel\DataMigration">
+          <RegValue Name="Completed" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>
