@@ -1,0 +1,63 @@
+;
+; Woa64Thermal: the Pixel 8a SoC temperature guard (ACPM TMU sensors, orderly power-off at 100 C) (KMDF)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Thermal.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Thermal.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Thermal.DeviceDesc% = Woa64Thermal_Inst, ACPI\AKWP0007
+
+[Woa64Thermal_Inst.NT]
+CopyFiles = Woa64Thermal_Files
+
+[Woa64Thermal_Files]
+Woa64Thermal.sys
+
+[Woa64Thermal_Inst.NT.Services]
+AddService = Woa64Thermal, 0x00000002, Woa64Thermal_Service
+
+[Woa64Thermal_Service]
+DisplayName    = %Woa64Thermal.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\Woa64Thermal.sys
+AddReg         = Woa64Thermal_Parameters
+
+; bring-up: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor
+[Woa64Thermal_Parameters]
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+
+[Woa64Thermal_Inst.NT.Wdf]
+KmdfService = Woa64Thermal, Woa64Thermal_WdfSect
+
+[Woa64Thermal_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider                = "Akita WoA"
+Manufacturer            = "Google"
+DiskName                = "Woa64Thermal installation disk"
+Woa64Thermal.DeviceDesc = "Thermal guard (Pixel 8a)"
+Woa64Thermal.SvcDesc    = "Pixel 8a thermal guard"
+REG_DWORD               = 0x00010001

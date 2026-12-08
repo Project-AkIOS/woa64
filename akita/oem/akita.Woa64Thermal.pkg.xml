@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Thermal: SoC temperature guard (ACPI\AKWP0007: ACPM TMU sensors over the APM mailbox), powers off at 100 C. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Thermal">
+  <Components>
+    <Driver InfSource="Woa64Thermal\Woa64Thermal.inf">
+      <Reference Source="Woa64Thermal\Woa64Thermal.sys"/>
+      <Files>
+        <File Source="Woa64Thermal\Woa64Thermal.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>
