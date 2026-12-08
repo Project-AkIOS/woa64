@@ -1,0 +1,676 @@
+/*
+ * Woa64Battery: the Pixel 8a's (akita) battery for Windows, as a battery miniclass driver under battc.sys.
+ *
+ * The battery is measured by the MAX77759's fuel gauge (Maxim ModelGauge m5) at I2C address 0x36; the same chip's
+ * charger is at 0x69. Both hang off hsi2c@10CB0000 (a Samsung USI high-speed I2C controller, 400 kHz), which Google's
+ * bootloader leaves configured (it talks to the charger and the eUSB2 repeater on that bus); ACPI\AKWP0006's one memory
+ * resource is that controller. Nothing is written to either chip: every access is "write the register number, read
+ * two bytes" (the gauge) or one byte (the charger).
+ *
+ * The gauge's registers and units, checked against Android's maxfg power supply on this phone (2026-12-08):
+ *
+ *   0x05 RepCap      2 mAh            0x06 RepSOC      1/256 %          0x08 Temp       1/256 degC (signed)
+ *   0x09 VCell       78.125 uV        0x0A Current     312.5 uA (signed, + = into the battery)
+ *   0x0B AvgCurrent  312.5 uA         0x10 FullCapRep  2 mAh            0x11 TTE        5.625 s
+ *   0x17 Cycles      1/100 cycle      0x18 DesignCap   2 mAh            0x23 FullCapNom 2 mAh
+ *
+ * Charger: CHG_INT_OK (0xB4) bit 6 CHGIN_OK = a source on the USB port; CHG_DETAILS_01 (0xB6) bits 3:0 = charger
+ * state (0-3 = precharge / constant current / constant voltage / top-off: charging; 4 done). Both as AkIOS'
+ * hakios.akita_battery.c reads them.
+ *
+ * Windows wants capacities in mWh: mAh times a nominal 3.85 V. The remaining capacity is reported as RepSOC of the
+ * full capacity, so Windows' percentage is the gauge's own (as Android shows it). The driver polls every 10 s and tells
+ * battc when the percentage or the power state changed; there is no AC adapter device, Windows takes "on AC" from the
+ * battery's BATTERY_POWER_ON_LINE.
+ *
+ * The I2C controller (an Exynos 7 HSI2C in a USI block) is driven in its auto mode, polled, as AkIOS'
+ * akios_i2c11.c drives it on this phone: no interrupt.
+ * The first transfers are traced in full to the EL2 monitor, and the driver only registers a battery after it has read
+ * a plausible DesignCap: a controller it cannot drive leaves no battery rather than a wrong one.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ */
+#include <ntddk.h>
+#include <wdf.h>
+#include <batclass.h>
+
+#define HSI2C_SIZE          0x1000
+#define POLL_S              10
+#define NOMINAL_MV          3850
+
+/* hsi2c registers */
+#define HSI2C_CTL           0x00
+#define HSI2C_FIFO_CTL      0x04
+#define HSI2C_INT_ENABLE    0x20
+#define HSI2C_INT_STATUS    0x24
+#define HSI2C_ERR_STATUS    0x2C
+#define HSI2C_FIFO_STATUS   0x30
+#define HSI2C_TX_DATA       0x34
+#define HSI2C_RX_DATA       0x38
+#define HSI2C_CONF          0x40
+#define HSI2C_AUTO_CONF     0x44
+#define HSI2C_TIMEOUT       0x48
+#define HSI2C_TRANS_STATUS  0x50
+#define HSI2C_TIMING_FS1    0x60
+#define HSI2C_TIMING_FS2    0x64
+#define HSI2C_TIMING_FS3    0x68
+#define HSI2C_TIMING_SLA    0x6C
+#define HSI2C_ADDR          0x70
+#define USI_CON             0xC0
+#define USI_OPTION          0xC4
+
+#define CTL_FUNC_MODE_I2C   (1u << 0)
+#define CTL_MASTER          (1u << 3)
+#define CTL_RXCHON          (1u << 6)
+#define CTL_TXCHON          (1u << 7)
+#define FIFO_RX_EN          (1u << 0)
+#define FIFO_TX_EN          (1u << 1)
+#define FIFO_TX_FULL        (1u << 7)
+#define FIFO_RX_EMPTY       (1u << 24)
+#define TIMEOUT_EN          (1u << 31)
+#define MASTER_BUSY         (1u << 17)
+#define INT_DONE            (1u << 7)
+#define INT_ERRORS          ((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))   /* abort, no ACK, no device, timeout */
+#define INT_ALL             (INT_DONE | INT_ERRORS)
+#define CONF_AUTO_MODE      (1u << 31)
+#define AUTO_READ           (1u << 16)
+#define AUTO_STOP           (1u << 17)
+#define AUTO_RUN            (1u << 31)
+#define ADDR_SLAVE(a)       (((ULONG)(a) & 0x3ff) << 10)
+
+/* chips */
+#define FG_ADDR             0x36
+#define CHG_ADDR            0x69
+#define FG_REPCAP           0x05
+#define FG_REPSOC           0x06
+#define FG_TEMP             0x08
+#define FG_VCELL            0x09
+#define FG_CURRENT          0x0A
+#define FG_AVGCURRENT       0x0B
+#define FG_FULLCAPREP       0x10
+#define FG_TTE              0x11
+#define FG_CYCLES           0x17
+#define FG_DESIGNCAP        0x18
+#define CHG_INT_OK          0xB4
+#define CHG_DETAILS_01      0xB6
+
+#define BATTERY_TAG         1
+
+/*
+ * Bring-up tracing: with Parameters\MonitorTrace = 1 each step is reported to the EL2 monitor (HVC #0x415A). Never set
+ * it without that monitor: HVC is undefined at EL1 when nothing runs at EL2. gTraceLeft caps this driver's share of the
+ * monitor's per-boot trace budget.
+ */
+extern void Woa64BatteryHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
+static BOOLEAN gTrace;
+static LONG gTraceLeft = 40;
+#define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
+#define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
+                                Woa64BatteryHvcTrace(TAG4(t), (ULONG64)(a), (ULONG64)(b)); } while (0)
+
+/*
+ * Diagnostics block, always kept: the monitor finds it in the loaded image by its magic "W64DIAG1" and prints it at its
+ * planned reset. Words: polls, last RepSOC raw, last VCell raw, last Current raw (low 16) | charger CHG_INT_OK / DETAILS_01 (bits 16-31),
+ * I2C errors, last error (step << 32 | INT_STATUS, F1F0F1F0: FIFO wait), BatteryClassStatusNotify calls.
+ */
+static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
+
+typedef struct _BATT_STATE {
+    ULONG   SocPct;             /* 0-100 */
+    ULONG   VoltageMv;
+    LONG    CurrentMa;          /* + charging */
+    ULONG   FullMah, DesignMah, Cycles;
+    LONG    TempDeciC;
+    ULONG   TteS;               /* 0xffff raw: unknown */
+    BOOLEAN Online, Charging, Valid;
+} BATT_STATE;
+
+typedef struct _DEVICE_CONTEXT {
+    volatile UCHAR *Hsi2c;
+    WDFWAITLOCK     Lock;           /* the bus and State */
+    WDFWAITLOCK     ClassLock;      /* ClassHandle */
+    PVOID           ClassHandle;
+    WDFTIMER        Timer;
+    BOOLEAN         Usable;
+    BATT_STATE      State;
+    ULONG           LastSoc, LastPowerState;
+    LONG            Verbose;        /* transfers still traced step by step */
+} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD BattDeviceAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE BattPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE BattReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY BattD0Entry;
+EVT_WDF_DEVICE_D0_EXIT BattD0Exit;
+EVT_WDF_TIMER BattTick;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS BattPreprocessDeviceControl;
+BCLASS_QUERY_TAG_CALLBACK BattQueryTag;
+BCLASS_QUERY_INFORMATION_CALLBACK BattQueryInformation;
+BCLASS_SET_INFORMATION_CALLBACK BattSetInformation;
+BCLASS_QUERY_STATUS_CALLBACK BattQueryStatus;
+BCLASS_SET_STATUS_NOTIFY_CALLBACK BattSetStatusNotify;
+BCLASS_DISABLE_STATUS_NOTIFY_CALLBACK BattDisableStatusNotify;
+
+static ULONG Rd(PDEVICE_CONTEXT Ctx, ULONG Offset)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Hsi2c + Offset));
+}
+
+static VOID Wr(PDEVICE_CONTEXT Ctx, ULONG Offset, ULONG Value)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Hsi2c + Offset), Value);
+}
+
+static VOID Snapshot(PDEVICE_CONTEXT Ctx, const char *Tag)
+{
+    TRACE(Tag, ((ULONG64)Rd(Ctx, HSI2C_INT_STATUS) << 32) | Rd(Ctx, HSI2C_TRANS_STATUS),
+          ((ULONG64)Rd(Ctx, HSI2C_FIFO_STATUS) << 32) | Rd(Ctx, HSI2C_AUTO_CONF));
+}
+
+/* waits up to WAIT_US for (register & Mask) == Want */
+#define WAIT_US             10000
+static BOOLEAN WaitFor(PDEVICE_CONTEXT Ctx, ULONG Offset, ULONG Mask, ULONG Want)
+{
+    ULONG i;
+
+    for (i = 0; i < WAIT_US; i++) {
+        if ((Rd(Ctx, Offset) & Mask) == Want) {
+            return TRUE;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return FALSE;
+}
+
+/* the end of a transfer: 0 when done, else INT_STATUS's error bits (~0: nothing within WAIT_US) */
+static ULONG TransferEnd(PDEVICE_CONTEXT Ctx)
+{
+    ULONG i;
+
+    for (i = 0; i < WAIT_US; i++) {
+        ULONG S = Rd(Ctx, HSI2C_INT_STATUS);
+
+        if (S & INT_ALL) {
+            Wr(Ctx, HSI2C_INT_STATUS, S);
+            return (S & INT_ERRORS) ? S : 0;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return ~0u;
+}
+
+/*
+ * One auto-mode transfer to or from the chip at Addr: Len bytes, with a STOP after it or not (a repeated start follows).
+ * The sequence is AkIOS' akios_i2c11.c transfer(), which runs this bus on this phone: timeout off, slave address, CTL
+ * (master, TX or RX channel on), INT_STATUS cleared, AUTO_CONF with the run bit, then the FIFO byte by byte, the end in
+ * INT_STATUS (bit 7 done; 8-11 abort, no ACK, no device, timeout), the master idle after a STOP, CTL back to I2C mode.
+ */
+static BOOLEAN Xfer(PDEVICE_CONTEXT Ctx, UCHAR Addr, BOOLEAN Read, PUCHAR Buf, ULONG Len, BOOLEAN Stop, ULONG Step)
+{
+    BOOLEAN Ok = TRUE;
+    ULONG i, End;
+
+    Wr(Ctx, HSI2C_TIMEOUT, Rd(Ctx, HSI2C_TIMEOUT) & ~TIMEOUT_EN);
+    Wr(Ctx, HSI2C_ADDR, ADDR_SLAVE(Addr));
+    Wr(Ctx, HSI2C_CTL, (Read ? CTL_RXCHON : CTL_TXCHON) | CTL_FUNC_MODE_I2C | CTL_MASTER);
+    Wr(Ctx, HSI2C_INT_STATUS, INT_ALL);
+    Wr(Ctx, HSI2C_AUTO_CONF, Len | AUTO_RUN | (Stop ? AUTO_STOP : 0) | (Read ? AUTO_READ : 0));
+    for (i = 0; i < Len && Ok; i++) {
+        if (Read) {
+            Ok = WaitFor(Ctx, HSI2C_FIFO_STATUS, FIFO_RX_EMPTY, 0);
+            if (Ok) {
+                Buf[i] = (UCHAR)Rd(Ctx, HSI2C_RX_DATA);
+            }
+        } else {
+            Ok = WaitFor(Ctx, HSI2C_FIFO_STATUS, FIFO_TX_FULL, 0);
+            if (Ok) {
+                Wr(Ctx, HSI2C_TX_DATA, Buf[i]);
+            }
+        }
+    }
+    End = TransferEnd(Ctx);
+    if (Stop) {
+        WaitFor(Ctx, HSI2C_TRANS_STATUS, MASTER_BUSY, 0);
+    }
+    if (!Ok || End != 0) {
+        gDiag[5]++;
+        gDiag[6] = ((ULONG64)Step << 32) | (Ok ? End : 0xF1F0F1F0);
+        Snapshot(Ctx, Read ? "BXRE" : "BXWE");
+        Wr(Ctx, HSI2C_CTL, CTL_FUNC_MODE_I2C);
+        return FALSE;
+    }
+    if (InterlockedDecrement(&Ctx->Verbose) >= 0) {
+        Snapshot(Ctx, Read ? "BXRD" : "BXWR");
+    }
+    Wr(Ctx, HSI2C_CTL, CTL_FUNC_MODE_I2C);
+    return TRUE;
+}
+
+/* register Reg of the chip at Addr, Len (1-2) bytes, little endian */
+static BOOLEAN ReadReg(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, ULONG Len, PULONG Value)
+{
+    UCHAR B[2] = { 0, 0 };
+
+    if (!Xfer(Ctx, Addr, FALSE, &Reg, 1, FALSE, ((ULONG)Addr << 8) | Reg) ||
+        !Xfer(Ctx, Addr, TRUE, B, Len, TRUE, 0x10000 | ((ULONG)Addr << 8) | Reg)) {
+        return FALSE;
+    }
+    *Value = B[0] | ((ULONG)B[1] << 8);
+    return TRUE;
+}
+
+/* reads everything into Ctx->State; under Ctx->Lock */
+static BOOLEAN Sample(PDEVICE_CONTEXT Ctx)
+{
+    ULONG Soc, Volt, Cur, Full, Design, Cyc, Temp, Tte, C0, C1;
+    BATT_STATE *S = &Ctx->State;
+
+    if (!ReadReg(Ctx, FG_ADDR, FG_REPSOC, 2, &Soc) || !ReadReg(Ctx, FG_ADDR, FG_VCELL, 2, &Volt) ||
+        !ReadReg(Ctx, FG_ADDR, FG_AVGCURRENT, 2, &Cur) || !ReadReg(Ctx, FG_ADDR, FG_FULLCAPREP, 2, &Full) ||
+        !ReadReg(Ctx, FG_ADDR, FG_DESIGNCAP, 2, &Design) || !ReadReg(Ctx, FG_ADDR, FG_CYCLES, 2, &Cyc) ||
+        !ReadReg(Ctx, FG_ADDR, FG_TEMP, 2, &Temp) || !ReadReg(Ctx, FG_ADDR, FG_TTE, 2, &Tte) ||
+        !ReadReg(Ctx, CHG_ADDR, CHG_INT_OK, 1, &C0) || !ReadReg(Ctx, CHG_ADDR, CHG_DETAILS_01, 1, &C1)) {
+        S->Valid = FALSE;
+        return FALSE;
+    }
+    gDiag[1]++;
+    gDiag[2] = Soc;
+    gDiag[3] = Volt;
+    gDiag[4] = (Cur & 0xffff) | (C0 << 16) | (C1 << 24);
+    S->SocPct = min((Soc + 128) / 256, 100);
+    S->VoltageMv = (ULONG)(((ULONG64)Volt * 78125) / 1000000);
+    S->CurrentMa = (LONG)((SHORT)Cur * 3125) / 10000;
+    S->FullMah = Full * 2;
+    S->DesignMah = Design * 2;
+    S->Cycles = Cyc / 100;
+    S->TempDeciC = (LONG)((SHORT)Temp * 10) / 256;
+    S->TteS = Tte == 0xffff ? 0xffffffff : (ULONG)(((ULONG64)Tte * 5625) / 1000);
+    S->Online = (C0 & (1u << 6)) != 0;                    /* CHGIN_OK */
+    S->Charging = S->Online && (C1 & 0xf) <= 3;
+    S->Valid = TRUE;
+    return TRUE;
+}
+
+static ULONG PowerState(const BATT_STATE *S)
+{
+    ULONG P = 0;
+
+    if (S->Online) {
+        P |= BATTERY_POWER_ON_LINE;
+    }
+    if (S->Charging) {
+        P |= BATTERY_CHARGING;
+    } else if (!S->Online) {
+        P |= BATTERY_DISCHARGING;
+    }
+    if (S->SocPct <= 3 && !S->Online) {
+        P |= BATTERY_CRITICAL;
+    }
+    return P;
+}
+
+static ULONG Mwh(ULONG Mah)
+{
+    return (ULONG)(((ULONG64)Mah * NOMINAL_MV) / 1000);
+}
+
+/* --- battery class callbacks (PASSIVE_LEVEL) --- */
+
+NTSTATUS BattQueryTag(PVOID Context, PULONG BatteryTag)
+{
+    PDEVICE_CONTEXT Ctx = Context;
+
+    *BatteryTag = Ctx->Usable ? BATTERY_TAG : BATTERY_TAG_INVALID;
+    return Ctx->Usable ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+}
+
+static NTSTATUS PutString(PCWSTR Str, PVOID Buffer, ULONG BufferLength, PULONG ReturnedLength)
+{
+    ULONG Bytes = (ULONG)((wcslen(Str) + 1) * sizeof(WCHAR));
+
+    *ReturnedLength = Bytes;
+    if (Buffer == NULL || BufferLength < Bytes) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    RtlCopyMemory(Buffer, Str, Bytes);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattQueryInformation(PVOID Context, ULONG BatteryTag, BATTERY_QUERY_INFORMATION_LEVEL Level, LONG AtRate,
+                              PVOID Buffer, ULONG BufferLength, PULONG ReturnedLength)
+{
+    PDEVICE_CONTEXT Ctx = Context;
+    BATT_STATE S;
+    PVOID Src = NULL;
+    ULONG Size = 0, Value;
+    BATTERY_INFORMATION Info;
+    BATTERY_REPORTING_SCALE Scale;
+
+    UNREFERENCED_PARAMETER(AtRate);
+    if (BatteryTag != BATTERY_TAG || !Ctx->Usable) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    S = Ctx->State;
+    WdfWaitLockRelease(Ctx->Lock);
+
+    switch (Level) {
+    case BatteryInformation:
+        RtlZeroMemory(&Info, sizeof(Info));
+        Info.Capabilities = BATTERY_SYSTEM_BATTERY;
+        Info.Technology = 1;                                    /* rechargeable */
+        RtlCopyMemory(Info.Chemistry, "LION", 4);
+        Info.DesignedCapacity = Mwh(S.DesignMah);
+        Info.FullChargedCapacity = Mwh(S.FullMah);
+        Info.DefaultAlert1 = Info.FullChargedCapacity * 7 / 100;
+        Info.DefaultAlert2 = Info.FullChargedCapacity * 4 / 100;
+        Info.CriticalBias = 0;
+        Info.CycleCount = S.Cycles;
+        Src = &Info;
+        Size = sizeof(Info);
+        break;
+    case BatteryGranularityInformation:
+        Scale.Granularity = max(Mwh(S.FullMah) / 100, 1);
+        Scale.Capacity = Mwh(S.FullMah);
+        Src = &Scale;
+        Size = sizeof(Scale);
+        break;
+    case BatteryTemperature:
+        Value = (ULONG)(S.TempDeciC + 2732);                    /* tenths of a kelvin */
+        Src = &Value;
+        Size = sizeof(Value);
+        break;
+    case BatteryEstimatedTime:
+        Value = (S.Online || S.TteS == 0xffffffff) ? BATTERY_UNKNOWN_TIME : S.TteS;
+        Src = &Value;
+        Size = sizeof(Value);
+        break;
+    case BatteryDeviceName:
+        return PutString(L"Pixel 8a battery", Buffer, BufferLength, ReturnedLength);
+    case BatteryManufactureName:
+        return PutString(L"Google", Buffer, BufferLength, ReturnedLength);
+    case BatteryUniqueID:
+        return PutString(L"akita-bat0", Buffer, BufferLength, ReturnedLength);
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    *ReturnedLength = Size;
+    if (Buffer == NULL || BufferLength < Size) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    RtlCopyMemory(Buffer, Src, Size);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattQueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS BatteryStatus)
+{
+    PDEVICE_CONTEXT Ctx = Context;
+    BATT_STATE S;
+    ULONG Full;
+
+    if (BatteryTag != BATTERY_TAG || !Ctx->Usable) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    S = Ctx->State;
+    WdfWaitLockRelease(Ctx->Lock);
+    Full = Mwh(S.FullMah);
+    BatteryStatus->PowerState = PowerState(&S);
+    BatteryStatus->Capacity = Full * S.SocPct / 100;
+    BatteryStatus->Voltage = S.VoltageMv;
+    BatteryStatus->Rate = (LONG)(((LONGLONG)S.CurrentMa * (LONGLONG)S.VoltageMv) / 1000);   /* mW, + charging */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattSetStatusNotify(PVOID Context, ULONG BatteryTag, PBATTERY_NOTIFY BatteryNotify)
+{
+    UNREFERENCED_PARAMETER(BatteryNotify);
+    return (BatteryTag == BATTERY_TAG && ((PDEVICE_CONTEXT)Context)->Usable) ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+}
+
+NTSTATUS BattDisableStatusNotify(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattSetInformation(PVOID Context, ULONG BatteryTag, BATTERY_SET_INFORMATION_LEVEL Level, PVOID Buffer)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(BatteryTag);
+    UNREFERENCED_PARAMETER(Level);
+    UNREFERENCED_PARAMETER(Buffer);
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* --- polling --- */
+
+VOID BattTick(WDFTIMER Timer)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfTimerGetParentObject(Timer));
+    BOOLEAN Ok, Notify = FALSE;
+    ULONG Power = 0;
+
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    Ok = Sample(Ctx);
+    if (Ok) {
+        Power = PowerState(&Ctx->State);
+        Notify = Ctx->State.SocPct != Ctx->LastSoc || Power != Ctx->LastPowerState;
+        Ctx->LastSoc = Ctx->State.SocPct;
+        Ctx->LastPowerState = Power;
+    }
+    WdfWaitLockRelease(Ctx->Lock);
+    if (Notify) {
+        WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+        if (Ctx->ClassHandle != NULL) {
+            BatteryClassStatusNotify(Ctx->ClassHandle);
+            gDiag[7]++;
+        }
+        WdfWaitLockRelease(Ctx->ClassLock);
+        TRACE("BNTF", ((ULONG64)Ctx->State.SocPct << 32) | Power, ((ULONG64)Ctx->State.VoltageMv << 32) |
+              (ULONG)Ctx->State.CurrentMa);
+    }
+    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_SEC(POLL_S));
+}
+
+/* --- PnP / power --- */
+
+NTSTATUS BattPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+    ULONG i, Count = WdfCmResourceListGetCount(Translated), Design = 0;
+    BATTERY_MINIPORT_INFO Init;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(Raw);
+    for (i = 0; i < Count && Ctx->Hsi2c == NULL; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR D = WdfCmResourceListGetDescriptor(Translated, i);
+
+        if (D != NULL && D->Type == CmResourceTypeMemory && D->u.Memory.Length >= HSI2C_SIZE) {
+            Ctx->Hsi2c = (volatile UCHAR *)MmMapIoSpace(D->u.Memory.Start, HSI2C_SIZE, MmNonCached);
+        }
+    }
+    if (Ctx->Hsi2c == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* what the bootloader left: CTL, CONF | FIFO_CTL, fast-mode timing, USI */
+    TRACE("BCTL", ((ULONG64)Rd(Ctx, HSI2C_CTL) << 32) | Rd(Ctx, HSI2C_CONF),
+          ((ULONG64)Rd(Ctx, HSI2C_FIFO_CTL) << 32) | Rd(Ctx, HSI2C_INT_ENABLE));
+    TRACE("BTIM", ((ULONG64)Rd(Ctx, HSI2C_TIMING_FS1) << 32) | Rd(Ctx, HSI2C_TIMING_FS2),
+          ((ULONG64)Rd(Ctx, HSI2C_TIMING_FS3) << 32) | Rd(Ctx, HSI2C_TIMING_SLA));
+    TRACE("BUSI", ((ULONG64)Rd(Ctx, USI_CON) << 32) | Rd(Ctx, USI_OPTION),
+          ((ULONG64)Rd(Ctx, HSI2C_TIMEOUT) << 32) | Rd(Ctx, HSI2C_ADDR));
+    Snapshot(Ctx, "BST0");
+
+    /* as akios_i2c11.c's bus_ready(): automatic mode and both FIFOs on if not left on (MASTER is set per transfer) */
+    if ((Rd(Ctx, HSI2C_CONF) & CONF_AUTO_MODE) == 0 ||
+        (Rd(Ctx, HSI2C_FIFO_CTL) & (FIFO_RX_EN | FIFO_TX_EN)) != (FIFO_RX_EN | FIFO_TX_EN)) {
+        TRACE("BFIX", Rd(Ctx, HSI2C_CONF), Rd(Ctx, HSI2C_FIFO_CTL));
+        Wr(Ctx, HSI2C_CONF, Rd(Ctx, HSI2C_CONF) | CONF_AUTO_MODE);
+        Wr(Ctx, HSI2C_FIFO_CTL, Rd(Ctx, HSI2C_FIFO_CTL) | FIFO_RX_EN | FIFO_TX_EN);
+    }
+
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    Ctx->Verbose = 4;
+    if (ReadReg(Ctx, FG_ADDR, FG_DESIGNCAP, 2, &Design) && Design * 2 >= 1000 && Design * 2 <= 10000) {
+        Ctx->Usable = Sample(Ctx);
+    }
+    WdfWaitLockRelease(Ctx->Lock);
+    TRACE("BDES", Design, Ctx->Usable);
+    if (!Ctx->Usable) {
+        return STATUS_SUCCESS;
+    }
+    TRACE("BSMP", ((ULONG64)Ctx->State.SocPct << 32) | Ctx->State.VoltageMv,
+          ((ULONG64)(ULONG)Ctx->State.CurrentMa << 32) | (Ctx->State.Online | (Ctx->State.Charging << 1)));
+    Ctx->LastSoc = Ctx->State.SocPct;
+    Ctx->LastPowerState = PowerState(&Ctx->State);
+
+    RtlZeroMemory(&Init, sizeof(Init));
+    Init.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
+    Init.MinorVersion = BATTERY_CLASS_MINOR_VERSION;
+    Init.Context = Ctx;
+    Init.QueryTag = BattQueryTag;
+    Init.QueryInformation = BattQueryInformation;
+    Init.SetInformation = BattSetInformation;
+    Init.QueryStatus = BattQueryStatus;
+    Init.SetStatusNotify = BattSetStatusNotify;
+    Init.DisableStatusNotify = BattDisableStatusNotify;
+    Init.Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+    Init.DeviceName = NULL;
+    WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    Status = BatteryClassInitializeDevice(&Init, &Ctx->ClassHandle);
+    WdfWaitLockRelease(Ctx->ClassLock);
+    TRACE("BCLS", Status, 0);
+    return Status;
+}
+
+NTSTATUS BattReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+
+    UNREFERENCED_PARAMETER(Translated);
+    WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    if (Ctx->ClassHandle != NULL) {
+        BatteryClassUnload(Ctx->ClassHandle);
+        Ctx->ClassHandle = NULL;
+    }
+    WdfWaitLockRelease(Ctx->ClassLock);
+    Ctx->Usable = FALSE;
+    if (Ctx->Hsi2c != NULL) {
+        MmUnmapIoSpace((PVOID)Ctx->Hsi2c, HSI2C_SIZE);
+        Ctx->Hsi2c = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+
+    UNREFERENCED_PARAMETER(Previous);
+    if (Ctx->Usable) {
+        WdfTimerStart(Ctx->Timer, WDF_REL_TIMEOUT_IN_SEC(POLL_S));
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
+{
+    UNREFERENCED_PARAMETER(Target);
+    WdfTimerStop(GetContext(Device)->Timer, TRUE);
+    return STATUS_SUCCESS;
+}
+
+/* IOCTLs go to battc first (as the WDK's simbatt sample does); what it does not know goes on to the framework */
+NTSTATUS BattPreprocessDeviceControl(WDFDEVICE Device, PIRP Irp)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+    NTSTATUS Status = STATUS_NOT_SUPPORTED;
+
+    WdfWaitLockAcquire(Ctx->ClassLock, NULL);
+    if (Ctx->ClassHandle != NULL) {
+        Status = BatteryClassIoctl(Ctx->ClassHandle, Irp);
+    }
+    WdfWaitLockRelease(Ctx->ClassLock);
+    if (Status == STATUS_NOT_SUPPORTED) {
+        IoSkipCurrentIrpStackLocation(Irp);
+        Status = WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+    }
+    return Status;
+}
+
+NTSTATUS BattDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+    WDF_OBJECT_ATTRIBUTES Attributes;
+    WDF_TIMER_CONFIG TimerConfig;
+    WDFDEVICE Device;
+    PDEVICE_CONTEXT Ctx;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(Driver);
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+    Pnp.EvtDevicePrepareHardware = BattPrepareHardware;
+    Pnp.EvtDeviceReleaseHardware = BattReleaseHardware;
+    Pnp.EvtDeviceD0Entry = BattD0Entry;
+    Pnp.EvtDeviceD0Exit = BattD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
+    Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, BattPreprocessDeviceControl, IRP_MJ_DEVICE_CONTROL,
+                                                         NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, DEVICE_CONTEXT);
+    Status = WdfDeviceCreate(&Init, &Attributes, &Device);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    Ctx = GetContext(Device);
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = Device;
+    Status = WdfWaitLockCreate(&Attributes, &Ctx->Lock);
+    if (NT_SUCCESS(Status)) {
+        Status = WdfWaitLockCreate(&Attributes, &Ctx->ClassLock);
+    }
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    /* one-shot, re-armed by each tick; passive level: the I2C reads stall and take wait locks */
+    WDF_TIMER_CONFIG_INIT(&TimerConfig, BattTick);
+    TimerConfig.TolerableDelay = 1000;
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = Device;
+    Attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    Status = WdfTimerCreate(&TimerConfig, &Attributes, &Ctx->Timer);
+    TRACE("BADD", Status, 0);
+    return Status;
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG Config;
+    WDFDRIVER Driver;
+    WDFKEY Key;
+    ULONG Value = 0;
+    NTSTATUS Status;
+    DECLARE_CONST_UNICODE_STRING(Name, L"MonitorTrace");
+
+    WDF_DRIVER_CONFIG_INIT(&Config, BattDeviceAdd);
+    Status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, &Driver);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
+            gTrace = Value == 1;
+        }
+        WdfRegistryClose(Key);
+    }
+    TRACE("BDRV", 0, 0);
+    return STATUS_SUCCESS;
+}

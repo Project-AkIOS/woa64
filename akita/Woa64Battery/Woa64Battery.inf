@@ -1,0 +1,63 @@
+;
+; Woa64Battery: the Google Pixel 8a battery (MAX77759 fuel gauge) as a battery miniclass under battc.sys (KMDF)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Battery.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Battery.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Battery.DeviceDesc% = Woa64Battery_Inst, ACPI\AKWP0006
+
+[Woa64Battery_Inst.NT]
+CopyFiles = Woa64Battery_Files
+
+[Woa64Battery_Files]
+Woa64Battery.sys
+
+[Woa64Battery_Inst.NT.Services]
+AddService = Woa64Battery, 0x00000002, Woa64Battery_Service
+
+[Woa64Battery_Service]
+DisplayName    = %Woa64Battery.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\Woa64Battery.sys
+AddReg         = Woa64Battery_Parameters
+
+; bring-up: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor
+[Woa64Battery_Parameters]
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+
+[Woa64Battery_Inst.NT.Wdf]
+KmdfService = Woa64Battery, Woa64Battery_WdfSect
+
+[Woa64Battery_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider                = "Akita WoA"
+Manufacturer            = "Google"
+DiskName                = "Woa64Battery installation disk"
+Woa64Battery.DeviceDesc = "Battery (Pixel 8a)"
+Woa64Battery.SvcDesc    = "Pixel 8a battery"
+REG_DWORD               = 0x00010001

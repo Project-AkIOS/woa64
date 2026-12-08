@@ -11,6 +11,7 @@
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Ufs.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Buttons.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Touch.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Battery.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64TileMigration.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64NavBar.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64RootCerts.spkg"/>

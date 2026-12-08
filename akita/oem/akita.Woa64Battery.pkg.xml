@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Battery: the battery (ACPI\AKWP0006: MAX77759 fuel gauge and charger over hsi2c@10CB0000) under battc.sys. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Battery">
+  <Components>
+    <Driver InfSource="Woa64Battery\Woa64Battery.inf">
+      <Reference Source="Woa64Battery\Woa64Battery.sys"/>
+      <Files>
+        <File Source="Woa64Battery\Woa64Battery.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>
