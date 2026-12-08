@@ -12,6 +12,11 @@
   the driver tells the bring-up EL2 monitor (HVC #0x4159) that it has taken over, so the monitor stops its own kicks.
   Never set it without that monitor: HVC is undefined at EL1 when nothing runs at EL2.
 
+  With MonitorHandoff, each kick also asks the monitor whether it wants Windows to restart (HVC #0x415B, x0 = 1:
+  yes) -- its planned reset. Then a system thread restarts Windows the orderly way (NtShutdownSystem: drivers get
+  their shutdown IRPs, the registry hives and file systems are flushed), instead of the monitor resetting a running
+  system under it, which left hives half written. The monitor still resets by force if Windows does not restart soon.
+
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
@@ -33,11 +38,18 @@ static KTIMER          gTimer;
 static KDPC            gDpc;
 static BOOLEAN         gHandoff;
 static BOOLEAN         gHandedOff;
+static BOOLEAN         gRestarting;
+static KEVENT          gRestart;                 // set by the DPC when the monitor asks for a restart
+
+typedef enum { Woa64ShutdownNoReboot, Woa64ShutdownReboot, Woa64ShutdownPowerOff } WOA64_SHUTDOWN_ACTION;
+typedef NTSTATUS (NTAPI *NT_SHUTDOWN_SYSTEM)(WOA64_SHUTDOWN_ACTION Action);
 
 DRIVER_INITIALIZE       DriverEntry;
 KDEFERRED_ROUTINE       Woa64WdtKick;
+KSTART_ROUTINE          Woa64WdtRestartThread;
 
 extern void Woa64WdtHvcHandoff (ULONG Armed);    // Woa64WdtHvc.asm: hvc #0x4159 with x0 = bitmap of armed watchdogs
+extern ULONG Woa64WdtHvcRestartPoll (VOID);      // hvc #0x415B: 1 when the monitor wants Windows to restart
 
 static ULONG
 KickAll (
@@ -86,6 +98,33 @@ Woa64WdtKick (
     gHandedOff = TRUE;
     Woa64WdtHvcHandoff (Armed);
   }
+
+  if (gHandedOff && !gRestarting && (Woa64WdtHvcRestartPoll () == 1)) {
+    gRestarting = TRUE;                          // the kicks go on: the restart itself must not trip the watchdogs
+    KeSetEvent (&gRestart, IO_NO_INCREMENT, FALSE);
+  }
+}
+
+// the orderly restart, at PASSIVE_LEVEL in a system thread (PreviousMode KernelMode: no privilege check)
+_Use_decl_annotations_
+VOID
+Woa64WdtRestartThread (
+  PVOID  Context
+  )
+{
+  UNICODE_STRING      Name;
+  NT_SHUTDOWN_SYSTEM  Shutdown;
+
+  UNREFERENCED_PARAMETER (Context);
+
+  KeWaitForSingleObject (&gRestart, Executive, KernelMode, FALSE, NULL);
+  RtlInitUnicodeString (&Name, L"NtShutdownSystem");
+  Shutdown = (NT_SHUTDOWN_SYSTEM)MmGetSystemRoutineAddress (&Name);
+  if (Shutdown != NULL) {
+    Shutdown (Woa64ShutdownReboot);              // returns only if it failed; the monitor then resets by force
+  }
+
+  PsTerminateSystemThread (STATUS_SUCCESS);
 }
 
 static BOOLEAN
@@ -152,6 +191,17 @@ DriverEntry (
 
   gHandoff = ReadHandoff (RegistryPath);
   KickAll ();                                    // at once: the boot may have used most of the period already
+
+  if (gHandoff) {                                // the restart thread waits from now on (only with the monitor)
+    HANDLE  Thread;
+
+    KeInitializeEvent (&gRestart, NotificationEvent, FALSE);
+    if (NT_SUCCESS (PsCreateSystemThread (&Thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, Woa64WdtRestartThread, NULL))) {
+      ZwClose (Thread);
+    } else {
+      gRestarting = TRUE;                        // no thread: never ask (the monitor's forced reset stays)
+    }
+  }
 
   KeInitializeDpc (&gDpc, Woa64WdtKick, NULL);
   KeInitializeTimerEx (&gTimer, NotificationTimer);
