@@ -191,6 +191,8 @@ W64uComplete (
     // (seen in boot r11: OCS 0, RESPONSE UPIU, response 1), so that byte is only traced
     if ((Rsp->Response != 0) || (Rsp->Status != SCSISTAT_GOOD)) {
         TRACE_FEW ("URSP", ((ULONG64)Srb->Cdb[0] << 32) | ((ULONG64)Rsp->Response << 8) | Rsp->Status,
+                   ((ULONG64)Srb->Cdb[1] << 56) | ((ULONG64)Srb->Cdb[2] << 48) | ((ULONG64)Srb->Cdb[3] << 40) |
+                   ((ULONG64)Srb->Cdb[7] << 32) | ((ULONG64)Srb->Cdb[8] << 24) |
                    ((ULONG64)(Rsp->SenseData[2] & 0xF) << 16) | ((ULONG64)Rsp->SenseData[12] << 8) | Rsp->SenseData[13]);
     }
 
@@ -209,6 +211,18 @@ W64uComplete (
 
         if (Bounced && (Srb->SrbFlags & SRB_FLAGS_DATA_IN)) {
             RtlCopyMemory (Srb->DataBuffer, Ext->Bounce[Slot], Srb->DataTransferLength);
+        }
+
+        // the caching page tells Windows whether the device has a write cache (WCE): only then does disk.sys send
+        // SYNCHRONIZE CACHE for a flush and FUA for write-through
+        if (((Srb->Cdb[0] == SCSIOP_MODE_SENSE10) || (Srb->Cdb[0] == SCSIOP_MODE_SENSE)) && (Srb->DataBuffer != NULL) &&
+            (Srb->DataTransferLength >= 16)) {
+            PUCHAR  D = (PUCHAR)Srb->DataBuffer;
+
+            TRACE_FEW ("UMSN", ((ULONG64)Srb->Cdb[0] << 56) | ((ULONG64)Srb->Cdb[1] << 48) | ((ULONG64)Srb->Cdb[2] << 40) |
+                               ((ULONG64)Srb->Lun << 32) | Srb->DataTransferLength,
+                       ((ULONG64)D[0] << 56) | ((ULONG64)D[1] << 48) | ((ULONG64)D[2] << 40) | ((ULONG64)D[3] << 32) |
+                       ((ULONG64)D[6] << 24) | ((ULONG64)D[7] << 16) | ((ULONG64)D[8] << 8) | D[10]);
         }
     } else {
         Srb->ScsiStatus = Rsp->Status;
@@ -352,6 +366,22 @@ W64uExecuteScsi (
     Cmd->TaskTag         = (UCHAR)Slot;
     W64uPutBe32 (Cmd->ExpectedDataTransferLength, (Direction == UTRD_DD_NONE) ? 0 : Srb->DataTransferLength);
     StorPortCopyMemory (Cmd->Cdb, Srb->Cdb, Srb->CdbLength);
+    {
+        // diagnostics: device-level flushes (SYNCHRONIZE CACHE 10/16) and FUA writes (WRITE 10/12/16, CDB byte 1 bit 3)
+        static LONG  Syncs, Fuas;
+        LONG         N = 0;
+
+        if ((Srb->Cdb[0] == SCSIOP_SYNCHRONIZE_CACHE) || (Srb->Cdb[0] == SCSIOP_SYNCHRONIZE_CACHE16)) {
+            N = InterlockedIncrement (&Syncs);
+        } else if (((Srb->Cdb[0] == SCSIOP_WRITE) || (Srb->Cdb[0] == SCSIOP_WRITE12) || (Srb->Cdb[0] == SCSIOP_WRITE16)) &&
+                   (Srb->Cdb[1] & 0x08)) {
+            N = InterlockedIncrement (&Fuas);
+        }
+
+        if ((N != 0) && ((N & (N - 1)) == 0)) {
+            TRACE ("UFLU", ((ULONG64)Syncs << 32) | (ULONG)Fuas, ((ULONG64)Srb->Cdb[0] << 8) | Srb->Lun);
+        }
+    }
 
     // the PRDT: each scatter/gather element cut at 4 KiB boundaries; a table the host would mishandle (a piece not
     // starting on a 4 KiB boundary, or a short piece before the last) is replaced by the slot's bounce buffer
