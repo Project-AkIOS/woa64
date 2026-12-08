@@ -11,7 +11,9 @@
  * This driver only reads: nothing of the pin controller is written. Before it believes a pin it checks that the pin is
  * an input (CON 0) or an interrupt pin (CON 0xf); a key whose pin is something else is left alone. A press is a pin read
  * low twice in a row, 60 times a second; a key read as held before it has ever been seen released is not believed
- * (the same rules as AkIOS' hakios.akita_keys.c, which works on this phone).
+ * (the same rules as AkIOS' hakios.akita_keys.c, which works on this phone). "Seen released" is any stable released
+ * read: an earlier version set it only on a held-to-released change, which a never-held key cannot make, so no key
+ * was ever reported.
  *
  * Windows gets the keys through the Virtual HID Framework (vhf.sys, this device's lower filter) as one top-level
  * collection laid out as Windows' own button driver (hidinterrupt.sys, ACPI generic buttons) reports them: Portable
@@ -39,6 +41,13 @@ extern void Woa64ButtonsHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
 static BOOLEAN gTrace;
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace) Woa64ButtonsHvcTrace(TAG4(t), (ULONG64)(a), (ULONG64)(b)); } while (0)
+
+/*
+ * Diagnostics block, always kept (no HVC needed): the bring-up monitor finds it in the loaded image by its magic
+ * "W64DIAG1" and prints it at its planned reset. Words: polls, last gpa4 DAT, last gpa6 DAT, key state (bits 0-2 read
+ * down, 8-10 seen released, 16-18 held), reports submitted, last VhfReadReportSubmit status, key changes.
+ */
+static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
 
 /* report 1: bit 0 power, bit 1 volume up, bit 2 volume down, 5 bits padding */
 static const UCHAR gReportDescriptor[] = {
@@ -97,6 +106,11 @@ VOID ButtonsTick(WDFTIMER Timer)
     BOOLEAN Changed = FALSE;
     ULONG i;
 
+    ULONG64 State = 0;
+
+    gDiag[1]++;
+    gDiag[2] = Reg(Ctx, BANK_GPA4 + BANK_DAT);
+    gDiag[3] = Reg(Ctx, BANK_GPA6 + BANK_DAT);
     for (i = 0; i < ARRAYSIZE(Ctx->Keys); i++) {
         KEY *K = &Ctx->Keys[i];
         BOOLEAN Down;
@@ -105,18 +119,21 @@ VOID ButtonsTick(WDFTIMER Timer)
             continue;
         }
         Down = (Reg(Ctx, K->Bank + BANK_DAT) & (1u << K->Pin)) == 0;     /* active low */
-        if (Down == K->Last && Down != K->Held) {
+        if (Down == K->Last) {                                         /* the same twice in a row: stable */
             if (!Down) {
-                K->SeenReleased = TRUE;
+                K->SeenReleased = TRUE;     /* any stable release, not only one after a press (that never came) */
             }
-            if (K->SeenReleased) {
+            if (K->SeenReleased && Down != K->Held) {
                 K->Held = Down;
                 Changed = TRUE;
+                gDiag[7]++;
                 TRACE("BKEY", i, Down);
             }
         }
         K->Last = Down;
+        State |= ((ULONG64)Down << i) | ((ULONG64)K->SeenReleased << (8 + i)) | ((ULONG64)K->Held << (16 + i));
     }
+    gDiag[4] = State;
     if (Changed && Ctx->Vhf != NULL) {
         HID_XFER_PACKET Packet;
         UCHAR Bits = 0;
@@ -131,7 +148,8 @@ VOID ButtonsTick(WDFTIMER Timer)
         Packet.reportBuffer = Ctx->Report;
         Packet.reportBufferLen = sizeof(Ctx->Report);
         Packet.reportId = 1;
-        (void)VhfReadReportSubmit(Ctx->Vhf, &Packet);   /* VHF copies the report */
+        gDiag[6] = (ULONG)VhfReadReportSubmit(Ctx->Vhf, &Packet);   /* VHF copies the report */
+        gDiag[5]++;
     }
 }
 
