@@ -4,7 +4,8 @@
  *
  * A port of AkIOS' hakios.akita_touch.c and hakios.akita_acpm.c, which work on this phone:
  *   - the chip's supplies through Google's power firmware (ACPM, PMIC channel 2): S2MPG14 LDO4M (AVDD, 3.0 V) and
- *     LDO25M (DVDD, 1.8 V), the reset pin (gpp21-2) low around it, then high; nothing done when both are on already;
+ *     LDO25M (DVDD, 1.8 V), the reset pin (gpp21-2) low around it, then high; when both are on already (a cold boot:
+ *     the bootloader) only the reset pin is made an output (with a reset pulse if it was not one yet);
  *   - USI2's clock (CMU_HSI0: mux to the 24.576 MHz crystal, divider 1, gates held on), the USI block in SPI mode, the
  *     controller (Samsung s3c64xx: polled, 8-bit, mode 0, chip select by hand);
  *   - the Goodix protocol: the chip's description (where its touch report is, how long a finger's record is), the
@@ -273,6 +274,23 @@ static NTSTATUS PmicUpdate(PDEVICE_CONTEXT Ctx, ULONG Reg, UCHAR Mask, UCHAR Val
     return Want == Now ? STATUS_SUCCESS : PmicXfer(Ctx, TRUE, Reg, &Want);
 }
 
+/*
+ * The reset pin as an output (CON 1), driven low first so making it an output cannot glitch the chip out of reset.
+ * Android leaves it an output; after a cold boot (the bootloader alone) it is still an input, the line undriven and the
+ * chip silent. Returns whether it was not an output yet.
+ */
+static BOOLEAN ResetPinOutput(PDEVICE_CONTEXT Ctx)
+{
+    ULONG Con = Rd(Ctx, R_PIN_RESET, PIN_RESET_CON);
+
+    if (((Con >> (4 * PIN_RESET_BIT)) & 0xf) == 1) {
+        return FALSE;
+    }
+    Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
+    Wr(Ctx, R_PIN_RESET, PIN_RESET_CON, (Con & ~(0xfu << (4 * PIN_RESET_BIT))) | (1u << (4 * PIN_RESET_BIT)));
+    return TRUE;
+}
+
 static VOID TouchPower(PDEVICE_CONTEXT Ctx)
 {
     UCHAR Avdd = 0, Dvdd = 0;
@@ -281,15 +299,28 @@ static VOID TouchPower(PDEVICE_CONTEXT Ctx)
     if (!NT_SUCCESS(PmicXfer(Ctx, FALSE, S2MPG14_L4M_CTRL, &Avdd)) ||
         !NT_SUCCESS(PmicXfer(Ctx, FALSE, S2MPG14_L25M_CTRL, &Dvdd))) {
         TRACE("TPWX", 0, 0);            /* the PMIC could not be read: the chip's power left as it is */
+        if (ResetPinOutput(Ctx)) {      /* still: an undriven reset line keeps the chip silent */
+            SleepMs(2);
+            Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
+            SleepMs(100);
+        }
         return;
     }
     if ((Avdd & (LDO_ON | 0x3f)) == (LDO_ON | L4M_3V0) && (Dvdd & LDO_ON)) {
-        TRACE("TPWA", Avdd, Dvdd);      /* powered already */
+        /* powered already (the bootloader after a cold boot): the reset pin may still be an input */
+        BOOLEAN Fixed = ResetPinOutput(Ctx);
+
+        if (Fixed) {
+            SleepMs(2);
+            Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
+            SleepMs(100);               /* the chip's own start */
+        }
+        TRACE("TPWA", Avdd, ((ULONG64)Fixed << 16) | Dvdd);
         return;
     }
-    Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
-    Wr(Ctx, R_PIN_RESET, PIN_RESET_CON,
-       (Rd(Ctx, R_PIN_RESET, PIN_RESET_CON) & ~(0xfu << (4 * PIN_RESET_BIT))) | (1u << (4 * PIN_RESET_BIT)));
+    if (!ResetPinOutput(Ctx)) {
+        Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
+    }
     Status = PmicUpdate(Ctx, S2MPG14_L4M_CTRL, 0x3f, L4M_3V0);
     if (NT_SUCCESS(Status)) {
         Status = PmicUpdate(Ctx, S2MPG14_L4M_CTRL, LDO_ON, LDO_ON);
@@ -305,6 +336,7 @@ static VOID TouchPower(PDEVICE_CONTEXT Ctx)
 
 static VOID TouchReset(PDEVICE_CONTEXT Ctx)
 {
+    (void)ResetPinOutput(Ctx);
     Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
     SleepMs(2);
     Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
