@@ -42,7 +42,9 @@
 #define UCD_SIZE              (UCD_PRDT_OFFSET + W64U_PRDT_MAX * sizeof (PRDT_ENTRY))
 
 #define UTRL_SIZE             0x400                 // 32 descriptors; the list must be 1 KiB aligned
-#define UNCACHED_SIZE         (W64U_SLOTS * W64U_MAX_TRANSFER + UTRL_SIZE + W64U_SLOTS * UCD_SIZE)  // bounce first: page aligned
+#define UTMRL_SIZE            0x400                 // up to 8 task management descriptors, 1 KiB aligned
+#define UNCACHED_SIZE         (W64U_SLOTS * W64U_MAX_TRANSFER + UTRL_SIZE + UTMRL_SIZE + W64U_SLOTS * UCD_SIZE)  // bounce first: page aligned
+#define W64U_CLEAR_WAIT_US    100000                // slots / task requests must settle within this
 #define UFS_UTRLCNR           0x64                  // UFSHCI 3.0 completion notification (write 1 to clear)
 #define W64U_POLL_US          10000
 
@@ -61,6 +63,10 @@ typedef struct _W64U_EXTENSION {
     ULONG                Cap;
     PUTRD                Utrl;
     PHYSICAL_ADDRESS     UtrlPa;
+    PUTMRD               Utmrl;
+    PHYSICAL_ADDRESS     UtmrlPa;
+    BOOLEAN              TmReady;
+    ULONG                Fatal;                     // fatal error interrupts seen
     PUCHAR               Ucd[W64U_SLOTS];
     PHYSICAL_ADDRESS     UcdPa[W64U_SLOTS];
     PSCSI_REQUEST_BLOCK  Srb[W64U_SLOTS];
@@ -157,6 +163,13 @@ W64uStartController (
     W64uWrite (Ext, UFS_UTRLBA, Ext->UtrlPa.LowPart);
     W64uWrite (Ext, UFS_UTRLBAU, (ULONG)Ext->UtrlPa.HighPart);
     W64uWrite (Ext, UFS_UTRLRSR, 1);
+    Ext->TmReady = FALSE;
+    if (Hcs & HCS_UTMRLRDY) {
+        W64uWrite (Ext, UFS_UTMRLBA, Ext->UtmrlPa.LowPart);
+        W64uWrite (Ext, UFS_UTMRLBAU, (ULONG)Ext->UtmrlPa.HighPart);
+        W64uWrite (Ext, UFS_UTMRLRSR, 1);
+        Ext->TmReady = TRUE;
+    }
     W64uWrite (Ext, UFS_IE, IS_UTRCS | IS_ERRORS);
     Ext->Busy    = 0;
     Ext->Issued  = 0;
@@ -338,6 +351,10 @@ W64uExecuteScsi (
 
     if (!Ext->Running || (Slot == W64U_SLOTS)) {
         StorPortReleaseSpinLock (Ext, &Lock);
+        if (Slot == W64U_SLOTS) {
+            TRACE_FEW ("UBSY", Ext->Busy, Ext->Issued);
+            StorPortBusy (Ext, 1);                  // hold the queue until one request completes
+        }
         Srb->SrbStatus = SRB_STATUS_BUSY;
         StorPortNotification (RequestComplete, Ext, Srb);
         return TRUE;
@@ -497,6 +514,163 @@ W64uExecuteScsi (
 }
 
 //
+// Recovery (caller holds the interrupt lock; error paths only, so busy-waiting is acceptable)
+//
+
+// a task management function on slot 0 of the task list, synchronously; TRUE when the device did it
+static
+BOOLEAN
+W64uTaskManagement (
+    _In_ PW64U_EXTENSION Ext,
+    _In_ UCHAR Function,
+    _In_ UCHAR Lun,
+    _In_ UCHAR Tag
+    )
+{
+    PUTMRD  Tm = &Ext->Utmrl[0];
+    ULONG   Waited;
+    ULONG   Nexus;
+    ULONG   Service;
+    BOOLEAN Ok;
+
+    if (!Ext->TmReady) {
+        return FALSE;
+    }
+
+    RtlZeroMemory (Tm, sizeof (*Tm));
+    Tm->Dw0                     = UTRD_INTERRUPT;
+    Tm->Ocs                     = OCS_INVALID;
+    Tm->Request.TransactionType = UPIU_TYPE_TM_REQUEST;
+    Tm->Request.Lun             = Lun;
+    Tm->Request.TaskTag         = 0x80;              // above every transfer slot's tag
+    Tm->Request.Function        = Function;
+    W64uPutBe32 (Tm->Request.Param1, Lun);
+    W64uPutBe32 (Tm->Request.Param2, Tag);
+
+    // Samsung: a TM slot that names one task (ABORT/QUERY TASK) is marked, LU-wide functions are not (Linux
+    // ufs-exynos exynos_ufs_specify_nexus_t_tm_req)
+    Nexus = W64uRead (Ext, VS_UTMRL_NEXUS_TYPE);
+    W64uWrite (Ext, VS_UTMRL_NEXUS_TYPE, (Function == TM_ABORT_TASK) ? (Nexus | 1u) : (Nexus & ~1u));
+    W64uBarrier ();
+    W64uWrite (Ext, UFS_UTMRLDBR, 1u);
+    for (Waited = 0; (W64uRead (Ext, UFS_UTMRLDBR) & 1u) && (Waited < W64U_CLEAR_WAIT_US); Waited += 100) {
+        StorPortStallExecution (100);
+    }
+
+    if (W64uRead (Ext, UFS_UTMRLDBR) & 1u) {
+        W64uWrite (Ext, UFS_UTMRLCLR, ~1u);          // a 0 bit clears that slot
+        TRACE_FEW ("UTMT", ((ULONG64)Function << 8) | Lun, Tag);
+        return FALSE;
+    }
+
+    W64uWrite (Ext, UFS_IS, IS_UTMRCS);
+    Service = W64uGetBe32 (Tm->Response.Param1);
+    Ok = ((Tm->Ocs & 0xFF) == OCS_SUCCESS) && (Tm->Response.Response == 0) &&
+         ((Service == TM_SERVICE_COMPLETE) || (Service == TM_SERVICE_SUCCEEDED));
+    TRACE_FEW ("UTMR", ((ULONG64)Function << 40) | ((ULONG64)Lun << 32) | Tag,
+               ((ULONG64)(Tm->Ocs & 0xFF) << 40) | ((ULONG64)Tm->Response.Response << 32) | Service);
+    return Ok;
+}
+
+// clear the given slots on the host and wait until their doorbell bits drop; returns the slots still set
+static
+ULONG
+W64uClearSlots (
+    _In_ PW64U_EXTENSION Ext,
+    _In_ ULONG Slots
+    )
+{
+    ULONG  Waited;
+
+    if (Slots == 0) {
+        return 0;
+    }
+
+    W64uWrite (Ext, UFS_UTRLCLR, ~Slots);           // a 0 bit clears that slot
+    for (Waited = 0; (W64uRead (Ext, UFS_UTRLDBR) & Slots) && (Waited < W64U_CLEAR_WAIT_US); Waited += 100) {
+        StorPortStallExecution (100);
+    }
+
+    return W64uRead (Ext, UFS_UTRLDBR) & Slots;
+}
+
+// end the requests of these slots with Status (they are cleared on the host already)
+static
+VOID
+W64uFailSlots (
+    _In_ PW64U_EXTENSION Ext,
+    _In_ ULONG Slots,
+    _In_ UCHAR Status
+    )
+{
+    ULONG  Slot;
+
+    for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
+        PSCSI_REQUEST_BLOCK  Srb = Ext->Srb[Slot];
+
+        if ((Slots & (1u << Slot)) == 0) {
+            continue;
+        }
+
+        Ext->Srb[Slot] = NULL;
+        Ext->Busy    &= ~(1u << Slot);
+        Ext->Issued  &= ~(1u << Slot);
+        Ext->Bounced &= ~(1u << Slot);
+        if (Srb != NULL) {
+            Srb->SrbStatus = Status;
+            StorPortNotification (RequestComplete, Ext, Srb);
+        }
+    }
+}
+
+// the slots holding requests for one LUN (Lun == 0xFF: all)
+static
+ULONG
+W64uLunSlots (
+    _In_ PW64U_EXTENSION Ext,
+    _In_ UCHAR Lun
+    )
+{
+    ULONG  Slot, Slots = 0;
+
+    for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
+        if ((Ext->Srb[Slot] != NULL) && ((Lun == 0xFF) || (Ext->Srb[Slot]->Lun == Lun))) {
+            Slots |= 1u << Slot;
+        }
+    }
+
+    return Slots;
+}
+
+// reset LUN (0xFF: every LUN with requests) on the device, then clear and fail its requests on the host
+static
+VOID
+W64uResetLuns (
+    _In_ PW64U_EXTENSION Ext,
+    _In_ UCHAR Lun,
+    _In_ UCHAR Status
+    )
+{
+    ULONG  Slots;
+    ULONG  Left;
+    UCHAR  L;
+
+    W64uCollect (Ext);                              // what has finished completes normally
+    Slots = W64uLunSlots (Ext, Lun);
+    for (L = 0; L < W64U_LUNS; L++) {
+        if (((Lun == 0xFF) && (W64uLunSlots (Ext, L) != 0)) || (Lun == L)) {
+            W64uTaskManagement (Ext, TM_LOGICAL_UNIT_RESET, L, 0);   // the device drops the LU's task set
+        }
+    }
+
+    Left = W64uClearSlots (Ext, Slots & Ext->Issued);
+    TRACE_FEW ("URST", ((ULONG64)Lun << 32) | Slots, Left);
+    W64uFailSlots (Ext, Slots, Status);
+    Ext->Busy   |= Left;                            // a doorbell that would not clear: the slot stays out of use
+    Ext->Issued |= Left;                            // until the host does finish it (W64uComplete, no request)
+}
+
+//
 // Storport callbacks
 //
 static
@@ -547,6 +721,9 @@ W64uFindAdapter (
     ConfigInfo->MaximumNumberOfLogicalUnits = W64U_LUNS;
     ConfigInfo->InitiatorBusId[0]           = 1;
     ConfigInfo->SynchronizationModel        = StorSynchronizeFullDuplex;
+    ConfigInfo->MaxNumberOfIO               = W64U_SLOTS;          // Storport queues the rest itself
+    ConfigInfo->MaxIOsPerLun                = W64U_SLOTS;
+    ConfigInfo->InitialLunQueueDepth        = W64U_SLOTS;
     ConfigInfo->MapBuffers                  = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;   // for bounce copies
     ConfigInfo->Dma64BitAddresses           = (Ext->Cap & CAP_64AS) ? SCSI_DMA64_MINIPORT_SUPPORTED : 0;
 
@@ -566,8 +743,10 @@ W64uFindAdapter (
     Uncached   += W64U_SLOTS * W64U_MAX_TRANSFER;
     Ext->Utrl   = (PUTRD)Uncached;
     Ext->UtrlPa = StorPortGetPhysicalAddress (Ext, NULL, Uncached, &Length);
+    Ext->Utmrl   = (PUTMRD)(Uncached + UTRL_SIZE);
+    Ext->UtmrlPa = StorPortGetPhysicalAddress (Ext, NULL, Ext->Utmrl, &Length);
     for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
-        Ext->Ucd[Slot]   = Uncached + UTRL_SIZE + Slot * UCD_SIZE;
+        Ext->Ucd[Slot]   = Uncached + UTRL_SIZE + UTMRL_SIZE + Slot * UCD_SIZE;
         Pa               = StorPortGetPhysicalAddress (Ext, NULL, Ext->Ucd[Slot], &Length);
         Ext->UcdPa[Slot] = Pa;
     }
@@ -599,9 +778,40 @@ W64uStartIo (
 
     case SRB_FUNCTION_RESET_BUS:
     case SRB_FUNCTION_RESET_DEVICE:
-    case SRB_FUNCTION_RESET_LOGICAL_UNIT:
-    case SRB_FUNCTION_FLUSH:
-    case SRB_FUNCTION_SHUTDOWN:
+    case SRB_FUNCTION_RESET_LOGICAL_UNIT: {
+        STOR_LOCK_HANDLE  Lock;
+
+        StorPortAcquireSpinLock (Ext, InterruptLock, NULL, &Lock);
+        W64uResetLuns (Ext, (Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) ? Srb->Lun : 0xFF, SRB_STATUS_BUS_RESET);
+        StorPortReleaseSpinLock (Ext, &Lock);
+        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        break;
+    }
+
+    case SRB_FUNCTION_ABORT_COMMAND: {
+        STOR_LOCK_HANDLE     Lock;
+        PSCSI_REQUEST_BLOCK  Victim = Srb->NextSrb;
+        ULONG                Slot;
+
+        Srb->SrbStatus = SRB_STATUS_ABORT_FAILED;
+        StorPortAcquireSpinLock (Ext, InterruptLock, NULL, &Lock);
+        W64uCollect (Ext);
+        for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
+            if ((Victim != NULL) && (Ext->Srb[Slot] == Victim)) {
+                if (W64uTaskManagement (Ext, TM_ABORT_TASK, Victim->Lun, (UCHAR)Slot) &&
+                    (W64uClearSlots (Ext, (1u << Slot) & Ext->Issued) == 0)) {
+                    W64uFailSlots (Ext, 1u << Slot, SRB_STATUS_ABORTED);
+                    Srb->SrbStatus = SRB_STATUS_SUCCESS;
+                }
+                break;
+            }
+        }
+        StorPortReleaseSpinLock (Ext, &Lock);
+        break;
+    }
+
+    case SRB_FUNCTION_FLUSH:                         // the adapter caches nothing (CachesData FALSE)
+    case SRB_FUNCTION_SHUTDOWN:                      // disk.sys sends SYNCHRONIZE CACHE to the LUs itself
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         break;
 
@@ -628,6 +838,11 @@ W64uInterrupt (
     }
 
     W64uWrite (Ext, UFS_IS, Is);
+    if (Is & (IS_DFES | IS_HCFES | IS_SBFES | IS_UTPES)) {
+        Ext->Fatal++;                               // the requests time out; Storport then resets (W64uResetBus)
+        TRACE_FEW ("UFAT", Is, Ext->Fatal);
+    }
+
     if (Is & IS_ERRORS) {
         TRACE_FEW ("UERR", Is, W64uRead (Ext, UFS_UECPA));
         StorPortDebugPrint (0, "Woa64Ufs: error interrupt (IS %x, UECPA %x, UECDL %x, UECN %x, UECT %x)\n", Is,
@@ -646,17 +861,14 @@ W64uResetBus (
     _In_ ULONG PathId
     )
 {
-    PW64U_EXTENSION  Ext = (PW64U_EXTENSION)DeviceExtension;
-    ULONG            Slot;
+    PW64U_EXTENSION   Ext = (PW64U_EXTENSION)DeviceExtension;
+    STOR_LOCK_HANDLE  Lock;
 
-    W64uWrite (Ext, UFS_UTRLCLR, ~Ext->Busy);       // a 0 bit clears that slot
-    for (Slot = 0; Slot < W64U_SLOTS; Slot++) {
-        Ext->Srb[Slot] = NULL;
-    }
-
-    Ext->Busy    = 0;
-    Ext->Issued  = 0;
-    Ext->Bounced = 0;
+    // Storport's request timeout: reset the LUs that have requests on the device, so nothing they still hold can
+    // finish after Windows retried it, clear their slots on the host and wait for that, then fail them for a retry
+    StorPortAcquireSpinLock (Ext, InterruptLock, NULL, &Lock);
+    W64uResetLuns (Ext, 0xFF, SRB_STATUS_BUS_RESET);
+    StorPortReleaseSpinLock (Ext, &Lock);
     StorPortCompleteRequest (Ext, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     return TRUE;
 }

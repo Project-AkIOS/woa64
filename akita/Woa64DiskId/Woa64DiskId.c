@@ -90,6 +90,7 @@ Woa64DiskIdLayoutDone (
       (Ext->HaveRealId || HasMainOs (Layout, Irp->IoStatus.Information))) {
     if (!Ext->HaveRealId && !IsEqualGUID (&Layout->Gpt.DiskId, &gWindowsDiskId)) {
       Ext->RealId     = Layout->Gpt.DiskId;
+      KeMemoryBarrier ();                                       // the id complete before other CPUs see the flag
       Ext->HaveRealId = TRUE;
     }
 

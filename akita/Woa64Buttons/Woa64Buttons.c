@@ -26,7 +26,7 @@
 #include <wdf.h>
 #include <vhf.h>
 
-#define POLL_MS         16
+#define POLL_MS         30              /* two equal samples in a row = stable: 30-60 ms to a key change */
 #define PINCTRL_SIZE    0x1000
 #define BANK_GPA4       0x80
 #define BANK_GPA6       0xa0
@@ -247,6 +247,7 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Ctx->Keys[2] = (KEY){ "volume down", BANK_GPA4, 1, 2 };
 
     WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTick, POLL_MS);
+    TimerConfig.TolerableDelay = 10;    /* coalescable: the CPU may wake for it together with other timers */
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfTimerCreate(&TimerConfig, &Attributes, &Ctx->Timer);

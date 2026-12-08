@@ -135,8 +135,11 @@ typedef struct _DEVICE_CONTEXT {
     UCHAR           Info[GOODIX_MAX_READ];
     UCHAR           Report[GOODIX_HEADER + 32 * GOODIX_MAX_TOUCHES + 2];
     struct { BOOLEAN Down, Seen; USHORT X, Y; } Contact[GOODIX_MAX_TOUCHES];
-    UCHAR           HidReport[2 + 6 * HID_CONTACTS];
+    UCHAR           HidReport[1 + 6 * HID_CONTACTS + 2 + 1];    /* id, contacts, scan time, count */
     ULONG           Polls, Reports, Bad;
+    ULONG           ReadFails, BadRun;      /* in a row: the chip's health */
+    ULONG64         LastTouch;              /* when the last valid touch report came (us) */
+    ULONG64         ScanStart;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -310,6 +313,9 @@ static VOID TouchPower(PDEVICE_CONTEXT Ctx)
         /* powered already (the bootloader after a cold boot): the reset pin may still be an input */
         BOOLEAN Fixed = ResetPinOutput(Ctx);
 
+        if (!Fixed && !(Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & (1u << PIN_RESET_BIT))) {
+            Fixed = TRUE;               /* an output driven low (held in reset, e.g. by our own D0 exit) */
+        }
         if (Fixed) {
             SleepMs(2);
             Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
@@ -559,7 +565,9 @@ static BOOLEAN GoodixCommand(PDEVICE_CONTEXT Ctx, UCHAR Command, const UCHAR *Da
     0xA1, 0x02,             /* Collection (Logical) */                      \
     0x09, 0x42,             /*   Usage (Tip Switch) */                      \
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,             \
-    0x95, 0x07, 0x81, 0x03, /*   padding */                                 \
+    0x09, 0x47,             /*   Usage (Confidence): not a palm */          \
+    0x95, 0x01, 0x81, 0x02,                                                 \
+    0x95, 0x06, 0x81, 0x03, /*   padding */                                 \
     0x09, 0x51,             /*   Usage (Contact Identifier) */              \
     0x25, 0x0F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,                         \
     0x05, 0x01,             /*   Usage Page (Generic Desktop) */            \
@@ -581,6 +589,13 @@ static const UCHAR gReportDescriptor[] = {
     0x85, 0x01,             /*   Report ID (1) */
     FINGER, FINGER, FINGER, FINGER, FINGER,
     0x05, 0x0D,             /*   Usage Page (Digitizer) */
+    0x55, 0x0C,             /*   Unit Exponent (-4) */
+    0x66, 0x01, 0x10,       /*   Unit (seconds): 100 us steps */
+    0x35, 0x00, 0x47, 0xFF, 0xFF, 0x00, 0x00,
+    0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x01,
+    0x09, 0x56,             /*   Usage (Scan Time) */
+    0x81, 0x02,
     0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00,
     0x09, 0x54,             /*   Usage (Contact Count) */
     0x15, 0x00, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
@@ -620,14 +635,20 @@ static VOID HidPost(PDEVICE_CONTEXT Ctx)
             continue;
         }
         F = R + 1 + 6 * n++;
-        F[0] = Ctx->Contact[id].Seen ? 1 : 0;           /* a contact lifted is reported once, tip up */
+        F[0] = (Ctx->Contact[id].Seen ? 1 : 0) | 2;     /* tip (a contact lifted is reported once, tip up), confidence */
         F[1] = (UCHAR)id;
         F[2] = (UCHAR)Ctx->Contact[id].X;
         F[3] = (UCHAR)(Ctx->Contact[id].X >> 8);
         F[4] = (UCHAR)Ctx->Contact[id].Y;
         F[5] = (UCHAR)(Ctx->Contact[id].Y >> 8);
     }
-    R[1 + 6 * HID_CONTACTS] = (UCHAR)n;
+    {
+        ULONG Scan = (ULONG)((MicrosNow() - Ctx->ScanStart) / 100);     /* 100 us units, wrapping at 16 bits */
+
+        R[1 + 6 * HID_CONTACTS] = (UCHAR)Scan;
+        R[2 + 6 * HID_CONTACTS] = (UCHAR)(Scan >> 8);
+    }
+    R[3 + 6 * HID_CONTACTS] = (UCHAR)n;
     if (n == 0 || Ctx->Vhf == NULL) {
         return;
     }
@@ -677,9 +698,28 @@ static VOID GoodixReport(PDEVICE_CONTEXT Ctx, const UCHAR *Touches, ULONG Count)
         MapPoint(Ctx, Le16(T + 2), Le16(T + 4), &Ctx->Contact[id].X, &Ctx->Contact[id].Y);
         Ctx->Contact[id].Seen = TRUE;
     }
+    Ctx->LastTouch = MicrosNow();
     HidPost(Ctx);
     for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
         Ctx->Contact[id].Down = Ctx->Contact[id].Seen;
+    }
+}
+
+/* every contact Windows thinks is down: lifted (after a reset, a lost chip, a stop) */
+static VOID ReleaseAll(PDEVICE_CONTEXT Ctx)
+{
+    ULONG id;
+    BOOLEAN Any = FALSE;
+
+    for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+        Any |= Ctx->Contact[id].Down;
+        Ctx->Contact[id].Seen = FALSE;
+    }
+    if (Any) {
+        HidPost(Ctx);
+    }
+    for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+        Ctx->Contact[id].Down = FALSE;
     }
 }
 
@@ -704,7 +744,12 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
     ULONG Count;
 
     Ctx->Polls++;
-    if (!GoodixRead(Ctx, Ctx->TouchAddress, R, First) || R[0] == 0) {
+    if (!GoodixRead(Ctx, Ctx->TouchAddress, R, First)) {
+        Ctx->ReadFails++;
+        return FALSE;
+    }
+    Ctx->ReadFails = 0;
+    if (R[0] == 0) {
         return FALSE;
     }
     Ctx->Reports++;
@@ -715,6 +760,7 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
     }
     GoodixWrite(Ctx, Ctx->TouchAddress, &Zero, 1);
     if (!ChecksumOk(R, GOODIX_HEADER)) {
+        Ctx->BadRun++;
         if (Ctx->Bad++ < 8) {
             TRACE("TBAD", Le32(R), Le32(R + 4));
         }
@@ -723,6 +769,7 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
     if (R[0] & GOODIX_STATUS_REQUEST) {
         if ((R[2] & 0xf) == GOODIX_REQUEST_RESET || R[2] == GOODIX_REQUEST_RESET) {
             TRACE("TRST", 0, 0);
+            ReleaseAll(Ctx);
             TouchReset(Ctx);
         }
         return TRUE;
@@ -732,8 +779,10 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
     }
     if (Count > GOODIX_MAX_TOUCHES || (Count && !ChecksumOk(R + GOODIX_HEADER, Count * Ctx->PointLength + 2))) {
         Ctx->Bad++;
+        Ctx->BadRun++;
         return TRUE;
     }
+    Ctx->BadRun = 0;
     GoodixReport(Ctx, R + GOODIX_HEADER, Count);
     return TRUE;
 }
@@ -747,13 +796,27 @@ static BOOLEAN InterruptLineLow(PDEVICE_CONTEXT Ctx)
 
 static KSTART_ROUTINE TouchThread;
 
-static VOID TouchThread(PVOID Context)
+/* the chip answering: its firmware version block, checksum intact (no traces: called periodically) */
+static BOOLEAN GoodixAlive(PDEVICE_CONTEXT Ctx)
 {
-    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
+    UCHAR Version[28];
+
+    return GoodixRead(Ctx, GOODIX_FW_VERSION, Version, sizeof(Version)) && ChecksumOk(Version, sizeof(Version));
+}
+
+/* TRUE when the stop event came within Ms */
+static BOOLEAN StopWait(PDEVICE_CONTEXT Ctx, ULONG Ms)
+{
+    LARGE_INTEGER T;
+
+    T.QuadPart = -(LONGLONG)Ms * 10000;
+    return KeWaitForSingleObject(&Ctx->Stop, Executive, KernelMode, FALSE, &T) == STATUS_SUCCESS;
+}
+
+/* power, SPI, find the chip, set it up as Android does; FALSE: try again later */
+static BOOLEAN TouchStart(PDEVICE_CONTEXT Ctx, BOOLEAN Reset)
+{
     static const UCHAR Zero[1] = { 0 };
-    LARGE_INTEGER Poll, Fast;
-    ULONG Idle = 0, Tick = 0;
-    ULONG64 FastUntil = 0;
     BOOLEAN Found = FALSE;
     int Attempt;
 
@@ -761,10 +824,10 @@ static VOID TouchThread(PVOID Context)
     SpiClockOn(Ctx);
     if (!SpiInit(Ctx)) {
         TRACE("TSPI", 0, 0);            /* the controller does not keep what is written: its clock is off */
-        PsTerminateSystemThread(STATUS_DEVICE_NOT_READY);
+        return FALSE;
     }
     for (Attempt = 0; Attempt < 3 && !Found; Attempt++) {
-        if (Attempt == 2) {
+        if (Attempt == 2 || (Reset && Attempt == 0)) {
             TouchReset(Ctx);
         }
         Found = GoodixProbe(Ctx);
@@ -774,29 +837,94 @@ static VOID TouchThread(PVOID Context)
     }
     if (!Found) {
         TRACE("TNON", 0, 0);
-        PsTerminateSystemThread(STATUS_NO_SUCH_DEVICE);
+        return FALSE;
     }
     /* as Android sets the chip: 240 reports a second, every scan reported */
     TRACE("TCMD", GoodixCommand(Ctx, 0x9d, Zero, 1), GoodixCommand(Ctx, 0xc6, Zero, 1));
     TRACE("TRDY", 0, 0);
+    Ctx->ReadFails = Ctx->BadRun = 0;
+    return TRUE;
+}
 
-    Poll.QuadPart = -40000;             /* 4 ms: 250 looks a second */
-    Fast.QuadPart = -20000;             /* 2 ms while a finger is down, and 100 ms after */
+static VOID TouchThread(PVOID Context)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
+    LARGE_INTEGER Poll, Fast;
+    ULONG Idle = 0, Tick = 0, Dead = 0, Backoff = 1000, Recoveries = 0;
+    ULONG64 FastUntil = 0, NextAlive;
+    BOOLEAN FineClock = FALSE, Reset = FALSE;
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);    /* input must not wait behind busy work */
+    Ctx->ScanStart = MicrosNow();
     for (;;) {
-        BOOLEAN FastNow = AnyDown(Ctx) || MicrosNow() < FastUntil;
-
-        if (KeWaitForSingleObject(&Ctx->Stop, Executive, KernelMode, FALSE, FastNow ? &Fast : &Poll) == STATUS_SUCCESS) {
-            break;
+        /* (re)start; on failure retry with a growing pause instead of leaving touch dead until the next D0 */
+        while (!TouchStart(Ctx, Reset)) {
+            Reset = TRUE;
+            if (StopWait(Ctx, Backoff)) {
+                goto Out;
+            }
+            Backoff = min(Backoff * 2, 30000);
         }
-        if (InterruptLineLow(Ctx) || FastNow || ++Idle >= 20) {
-            Idle = 0;
-            if (GoodixPoll(Ctx)) {
-                FastUntil = MicrosNow() + 100000;
+        Backoff = 1000;
+        NextAlive = MicrosNow() + 30000000;
+
+        Poll.QuadPart = -80000;         /* 8 ms between looks at the interrupt line when idle */
+        Fast.QuadPart = -20000;         /* 2 ms while a finger is down, and 100 ms after */
+        for (;;) {
+            ULONG64 Now = MicrosNow();
+            BOOLEAN FastNow = AnyDown(Ctx) || Now < FastUntil;
+
+            /* the 2 ms waits need a finer clock than the 15.6 ms tick: only while touched (power) */
+            if (FastNow != FineClock) {
+                ExSetTimerResolution(FastNow ? 10000 : 0, FastNow);
+                FineClock = FastNow;
+            }
+            if (KeWaitForSingleObject(&Ctx->Stop, Executive, KernelMode, FALSE, FastNow ? &Fast : &Poll) == STATUS_SUCCESS) {
+                goto Out;
+            }
+            if (InterruptLineLow(Ctx) || FastNow || ++Idle >= 125) {
+                Idle = 0;
+                if (GoodixPoll(Ctx)) {
+                    FastUntil = MicrosNow() + 100000;
+                }
+            }
+            Now = MicrosNow();
+            /* the chip reports every scan while touched: a second without a report = the finger is gone for us */
+            if (AnyDown(Ctx) && Now - Ctx->LastTouch > 1000000) {
+                TRACE("TLFT", Ctx->Reports, Ctx->Polls);
+                ReleaseAll(Ctx);
+            }
+            /* health: transfers failing, or garbage, in a row; or the chip silent at the periodic check */
+            if (Ctx->ReadFails >= 50 || Ctx->BadRun >= 20) {
+                break;
+            }
+            if (!AnyDown(Ctx) && Now >= NextAlive) {
+                NextAlive = Now + 30000000;
+                Dead = GoodixAlive(Ctx) ? 0 : Dead + 1;
+                if (Dead >= 2) {
+                    break;
+                }
+            }
+            if (++Tick % 15000 == 0) {
+                TRACE("TSTA", ((ULONG64)Ctx->Reports << 32) | Ctx->Polls, Ctx->Bad);
             }
         }
-        if (++Tick % 15000 == 0) {
-            TRACE("TSTA", ((ULONG64)Ctx->Reports << 32) | Ctx->Polls, Ctx->Bad);
+        if (Recoveries++ < 8) {
+            TRACE("TREC", ((ULONG64)Ctx->ReadFails << 32) | Ctx->BadRun, Dead);
         }
+        ReleaseAll(Ctx);
+        Dead = 0;
+        Reset = TRUE;
+    }
+Out:
+    ReleaseAll(Ctx);
+    if (FineClock) {
+        ExSetTimerResolution(0, FALSE);
+    }
+    /* the chip held in reset until the next D0 (TouchPower releases it): it stops scanning */
+    if (Ctx->Reg[R_PIN_RESET] != NULL) {
+        (void)ResetPinOutput(Ctx);
+        Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -863,9 +991,6 @@ NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     if (Ctx->Thread != NULL) {
         return STATUS_SUCCESS;
     }
-    /* the thread's 2-4 ms waits need a finer clock than the default 15.6 ms tick */
-    ExSetTimerResolution(10000, TRUE);
-    Ctx->TimerResolutionSet = TRUE;
     KeClearEvent(&Ctx->Stop);
     InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     Status = PsCreateSystemThread(&Handle, THREAD_ALL_ACCESS, &Oa, NULL, NULL, TouchThread, Ctx);
@@ -874,6 +999,10 @@ NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     }
     Status = ObReferenceObjectByHandle(Handle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->Thread, NULL);
     ZwClose(Handle);
+    if (!NT_SUCCESS(Status)) {
+        KeSetEvent(&Ctx->Stop, IO_NO_INCREMENT, FALSE);     /* no handle to wait on it: at least it ends */
+        Ctx->Thread = NULL;
+    }
     TRACE("TD0 ", Status, 0);
     return Status;
 }

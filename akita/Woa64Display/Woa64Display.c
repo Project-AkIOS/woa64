@@ -802,6 +802,7 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
     PMDL Mdl;
     const UCHAR *Src;
     ULONG i;
+    ULONG RowFirst = 0;
 
     BOOLEAN Trace = (gPresents++ < 8);
 
@@ -822,9 +823,27 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* The source image belongs to the caller; lock it for the duration of the copy. */
-    Size = (SIZE_T)P->Pitch * Dev->DeskHeight;
-    Mdl = IoAllocateMdl(P->pSource, (ULONG)Size, FALSE, FALSE, NULL);
+    /* The source image belongs to the caller; lock the rows the rectangles need for the duration of the copy (the
+       scaler reads whole 4-line blocks). Locking the whole desktop each present cost ~3600 pages per frame. */
+    {
+        LONG Lo = (LONG)Dev->DeskHeight, Hi = 0;
+        for (i = 0; i < P->NumMoves; i++) {
+            Lo = min(Lo, P->pMoves[i].DestRect.top);
+            Hi = max(Hi, P->pMoves[i].DestRect.bottom);
+        }
+        for (i = 0; i < P->NumDirtyRects; i++) {
+            Lo = min(Lo, P->pDirtyRect[i].top);
+            Hi = max(Hi, P->pDirtyRect[i].bottom);
+        }
+        Lo = max(Lo, 0) / 4 * 4;
+        Hi = min((Hi + 3) / 4 * 4, (LONG)Dev->DeskHeight);
+        if (Hi <= Lo) {
+            return STATUS_SUCCESS;
+        }
+        RowFirst = (ULONG)Lo;
+        Size = (SIZE_T)P->Pitch * (ULONG)(Hi - Lo);
+    }
+    Mdl = IoAllocateMdl((PUCHAR)P->pSource + (SIZE_T)P->Pitch * RowFirst, (ULONG)Size, FALSE, FALSE, NULL);
     if (Mdl == NULL) {
         if (Trace) { TRACE("PRSX", STATUS_INSUFFICIENT_RESOURCES, __LINE__); }
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -839,6 +858,7 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
     }
     Src = (const UCHAR *)MmGetSystemAddressForMdlSafe(Mdl, HighPagePriority | MdlMappingNoExecute);
     if (Src != NULL) {
+        Src -= (SIZE_T)P->Pitch * RowFirst;   /* row y of the source at Src + y * Pitch; only locked rows are read */
         if (Dev->Scaled && !Dev->BandsCleared) {
             /* what the firmware left above and below the picture */
             FillFramebuffer(Dev, 0xFF000000);
@@ -852,7 +872,7 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
             CopyRect(Dev, Src, P->Pitch, &P->pDirtyRect[i]);
         }
         KeMemoryBarrier();
-        if (Trace) { TRACE("PRSK", *(const ULONG *)Src, *(volatile ULONG *)Dev->Fb); }
+        if (Trace) { TRACE("PRSK", *(const ULONG *)(Src + (SIZE_T)P->Pitch * RowFirst), *(volatile ULONG *)Dev->Fb); }
     }
     MmUnlockPages(Mdl);
     IoFreeMdl(Mdl);

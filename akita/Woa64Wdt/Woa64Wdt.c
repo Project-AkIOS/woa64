@@ -30,6 +30,8 @@
 #define WTCON_ENABLE    (1u << 5)
 #define WTCON_RESET     (1u << 0)
 #define KICK_PERIOD_MS  1000
+#define KICK_TOLERANCE  100                      // coalescing allowed per kick (ms); far below the watchdog period
+#define RESTART_DEADLINE_100NS  (120LL * 10000000)  // an orderly restart that takes longer: stop kicking
 
 static const ULONGLONG  gWdtBase[WDT_COUNT] = { 0x10060000ULL, 0x10070000ULL };   // CL0, CL1
 
@@ -39,6 +41,7 @@ static KDPC            gDpc;
 static BOOLEAN         gHandoff;
 static BOOLEAN         gHandedOff;
 static BOOLEAN         gRestarting;
+static ULONGLONG       gRestartAt;               // interrupt time of the restart request
 static KEVENT          gRestart;                 // set by the DPC when the monitor asks for a restart
 
 typedef enum { Woa64ShutdownNoReboot, Woa64ShutdownReboot, Woa64ShutdownPowerOff } WOA64_SHUTDOWN_ACTION;
@@ -93,6 +96,11 @@ Woa64WdtKick (
   UNREFERENCED_PARAMETER (Arg1);
   UNREFERENCED_PARAMETER (Arg2);
 
+  // a restart that hangs (a driver stuck in its shutdown) must still end: the watchdogs then reset the phone
+  if (gRestarting && (gRestartAt != 0) && (KeQueryInterruptTime () - gRestartAt > RESTART_DEADLINE_100NS)) {
+    return;
+  }
+
   Armed = KickAll ();
   if (gHandoff && !gHandedOff) {
     gHandedOff = TRUE;
@@ -101,6 +109,7 @@ Woa64WdtKick (
 
   if (gHandedOff && !gRestarting && (Woa64WdtHvcRestartPoll () == 1)) {
     gRestarting = TRUE;                          // the kicks go on: the restart itself must not trip the watchdogs
+    gRestartAt  = KeQueryInterruptTime ();       // .. for RESTART_DEADLINE_100NS
     KeSetEvent (&gRestart, IO_NO_INCREMENT, FALSE);
   }
 }
@@ -206,6 +215,6 @@ DriverEntry (
   KeInitializeDpc (&gDpc, Woa64WdtKick, NULL);
   KeInitializeTimerEx (&gTimer, NotificationTimer);
   Due.QuadPart = -(LONGLONG)KICK_PERIOD_MS * 10000;
-  KeSetTimerEx (&gTimer, Due, KICK_PERIOD_MS, &gDpc);
+  KeSetCoalescableTimer (&gTimer, Due, KICK_PERIOD_MS, KICK_TOLERANCE, &gDpc);
   return STATUS_SUCCESS;
 }

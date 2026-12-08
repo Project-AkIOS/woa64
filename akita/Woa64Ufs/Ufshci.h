@@ -164,6 +164,46 @@ typedef struct _UPIU_RESPONSE {
     UCHAR   SenseData[18];
 } UPIU_RESPONSE, *PUPIU_RESPONSE;
 
+//
+// UTP task management request descriptor (UTMRD), 80 bytes: header, request UPIU, response UPIU
+//
+#define UPIU_TYPE_TM_REQUEST       0x04
+#define UPIU_TYPE_TM_RESPONSE      0x24
+#define TM_ABORT_TASK              0x01
+#define TM_LOGICAL_UNIT_RESET      0x08
+#define TM_SERVICE_COMPLETE        0x00
+#define TM_SERVICE_SUCCEEDED       0x08
+
+typedef struct _UPIU_TM {
+    UCHAR   TransactionType;
+    UCHAR   Flags;
+    UCHAR   Lun;
+    UCHAR   TaskTag;
+    UCHAR   Reserved1;
+    UCHAR   Function;                               // request: TM function; response: reserved
+    UCHAR   Response;                               // response only
+    UCHAR   Reserved2;
+    UCHAR   TotalEhsLength;
+    UCHAR   Reserved3;
+    UCHAR   DataSegmentLength[2];
+    UCHAR   Param1[4];                              // big endian: request LUN / response service response
+    UCHAR   Param2[4];                              // request: task tag to manage
+    UCHAR   Param3[4];
+    UCHAR   Reserved4[8];
+} UPIU_TM, *PUPIU_TM;
+
 #pragma pack(pop)
+
+typedef struct _UTMRD {
+    ULONG   Dw0;                                    // I (bit 24)
+    ULONG   Reserved1;
+    ULONG   Ocs;
+    ULONG   Reserved2;
+    UPIU_TM Request;
+    UPIU_TM Response;
+} UTMRD, *PUTMRD;
+
+C_ASSERT (sizeof (UPIU_TM) == 32);
+C_ASSERT (sizeof (UTMRD) == 80);
 
 C_ASSERT (sizeof (UPIU_COMMAND) == 32);

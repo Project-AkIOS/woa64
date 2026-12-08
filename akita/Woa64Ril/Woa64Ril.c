@@ -20,7 +20,7 @@
         That is what happens to all of them here.
     RIL_Close (Open)
 
-  No C runtime and one import (ntdll's NtCreateEvent): the phone image has no kernel32.dll.
+  No C runtime and two imports (ntdll's NtCreateEvent, NtDuplicateObject): the phone image has no kernel32.dll.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -28,6 +28,8 @@
 #include <windows.h>
 
 NTSYSAPI LONG NTAPI NtCreateEvent (PHANDLE Event, ACCESS_MASK Access, PVOID Attributes, ULONG Type, BOOLEAN State);
+NTSYSAPI LONG NTAPI NtDuplicateObject (HANDLE SourceProcess, HANDLE Source, HANDLE TargetProcess, PHANDLE Target,
+                                       ACCESS_MASK Access, ULONG Attributes, ULONG Options);
 
 #define WOA64RIL_HANDLE  0x52363457u              // "W46R"
 #define WOA64RIL_ERROR   ((LONG)0x80004001L)      // E_NOTIMPL
@@ -111,7 +113,12 @@ RIL_IOControl (
       return FALSE;
     }
 
-    *(HANDLE *)Out = gNotification;
+    // each caller its own handle: if the service closes what it got (RIL_Close, a restart), the next open still
+    // gets a valid one
+    if (NtDuplicateObject ((HANDLE)-1, gNotification, (HANDLE)-1, (PHANDLE)Out, 0, 0, DUPLICATE_SAME_ACCESS) < 0) {
+      return FALSE;
+    }
+
     if (Returned != NULL) {
       *Returned = sizeof (HANDLE);
     }
