@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64NavBar: the shell's software navigation bar (Back, Start, Search on screen). The Pixel 8a has no hardware
+     Back/Start/Search keys, only power and volume; Windows 10 Mobile reads SoftwareModeEnabled under this key (the
+     image has the key and the per-resolution layouts, 1440x2560 included, but no value). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64NavBar">
+  <Components>
+    <OSComponent>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar">
+          <RegValue Name="SoftwareModeEnabled" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>
