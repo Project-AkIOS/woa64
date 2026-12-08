@@ -4,8 +4,8 @@
  * The battery is measured by the MAX77759's fuel gauge (Maxim ModelGauge m5) at I2C address 0x36; the same chip's
  * charger is at 0x69. Both hang off hsi2c@10CB0000 (a Samsung USI high-speed I2C controller, 400 kHz), which Google's
  * bootloader leaves configured (it talks to the charger and the eUSB2 repeater on that bus); ACPI\AKWP0006's one memory
- * resource is that controller. Nothing is written to either chip: every access is "write the register number, read
- * two bytes" (the gauge) or one byte (the charger).
+ * resource is that controller. The gauge is only read ("write the register number, read two bytes"); the charger, the
+ * USB-C port controller (0x25) and the eUSB2 repeater (0x3e) get the few writes described below.
  *
  * The gauge's registers and units, checked against Android's maxfg power supply on this phone (2026-12-08):
  *
@@ -17,6 +17,11 @@
  * Charger: CHG_INT_OK (0xB4) bit 6 CHGIN_OK = a source on the USB port; CHG_DETAILS_01 (0xB6) bits 3:0 = charger
  * state (0-3 = precharge / constant current / constant voltage / top-off: charging; 4 done). Both as AkIOS'
  * hakios.akita_battery.c reads them.
+ *
+ * Charging is the charger's own (the bootloader's settings and the chip's defaults): this driver writes only what
+ * AkIOS found necessary on this phone -- the input current limit from the cable's advertisement and, after a replug,
+ * the USB data switch and the eUSB repeater's port (see InputLimit, AfterReplug). Nothing else of the charger is
+ * touched; the next boot's bootloader sets its own values again.
  *
  * Windows wants capacities in mWh: mAh times a nominal 3.85 V. The remaining capacity is reported as RepSOC of the
  * full capacity, so Windows' percentage is the gauge's own (as Android shows it). The driver polls every 10 s and tells
@@ -93,6 +98,17 @@
 #define FG_DESIGNCAP        0x18
 #define CHG_INT_OK          0xB4
 #define CHG_DETAILS_01      0xB6
+#define CHG_CNFG_06         0xBF            /* bits 3:2 CHGPROT: 3 = the protected registers writable */
+#define CHG_CNFG_09         0xC2            /* CHGIN_ILIM bits 6:0 (0x04 + (uA - 125000) / 25000); bit 7 NO_AUTOIBUS */
+#define TCPC_ADDR           0x25            /* the MAX77759's USB-C port controller (TCPCI) */
+#define TCPC_CC_STATUS      0x1D            /* bit 4: the phone the sink; bits 1:0 / 3:2 CC1 / CC2 advertisement */
+#define TCPC_BC_STATUS1     0x87            /* bits 1:0: the BC1.2 charger type found (0: not yet) */
+#define TCPC_USBSW_CTRL     0x93
+#define USBSW_CONNECT       0x09            /* D+/D- to the USB PHY */
+#define RPTR_ADDR           0x3E            /* the eUSB2 repeater */
+#define RPTR_GLOBAL_CONFIG  0xB2
+#define RPTR_DISABLE_P1     0x40
+#define ILIM_MAX_UA         2000000
 
 #define BATTERY_TAG         1
 
@@ -111,7 +127,7 @@ static LONG gTraceLeft = 40;
 /*
  * Diagnostics block, always kept: the monitor finds it in the loaded image by its magic "W64DIAG1" and prints it at its
  * planned reset. Words: polls, last RepSOC raw, last VCell raw, last Current raw (low 16) | charger CHG_INT_OK / DETAILS_01 (bits 16-31),
- * I2C errors, last error (step << 32 | INT_STATUS, F1F0F1F0: FIFO wait), BatteryClassStatusNotify calls.
+ * I2C errors, last error (step << 32 | INT_STATUS, F1F0F1F0: FIFO wait), BatteryClassStatusNotify calls (low 32) | CHGIN_ILIM written (bits 32-39) and as found (40-47).
  */
 static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
 
@@ -122,7 +138,8 @@ typedef struct _BATT_STATE {
     ULONG   FullMah, DesignMah, Cycles;
     LONG    TempDeciC;
     ULONG   TteS;               /* 0xffff raw: unknown */
-    BOOLEAN Online, Charging, Valid;
+    ULONG   CableUa;            /* what the USB-C source advertises (0: not a 1.5/3 A source, or unknown) */
+    BOOLEAN Online, Charging, Present, Valid;
 } BATT_STATE;
 
 typedef struct _DEVICE_CONTEXT {
@@ -134,6 +151,8 @@ typedef struct _DEVICE_CONTEXT {
     BOOLEAN         Usable;
     BATT_STATE      State;
     ULONG           LastSoc, LastPowerState;
+    ULONG           IlimSetUa;      /* what CHGIN_ILIM was last set to (0: not by us for this cable) */
+    BOOLEAN         WasOnline;
     LONG            Verbose;        /* transfers still traced step by step */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
@@ -261,6 +280,17 @@ static BOOLEAN ReadReg(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, ULONG Len, PU
     return TRUE;
 }
 
+/* one byte to register Reg of the chip at Addr */
+static BOOLEAN WriteReg(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, UCHAR Value)
+{
+    UCHAR B[2];
+
+    B[0] = Reg;
+    B[1] = Value;
+
+    return Xfer(Ctx, Addr, FALSE, B, 2, TRUE, 0x20000 | ((ULONG)Addr << 8) | Reg);
+}
+
 /* reads everything into Ctx->State; under Ctx->Lock */
 static BOOLEAN Sample(PDEVICE_CONTEXT Ctx)
 {
@@ -289,6 +319,20 @@ static BOOLEAN Sample(PDEVICE_CONTEXT Ctx)
     S->TteS = Tte == 0xffff ? 0xffffffff : (ULONG)(((ULONG64)Tte * 5625) / 1000);
     S->Online = (C0 & (1u << 6)) != 0;                    /* CHGIN_OK */
     S->Charging = S->Online && (C1 & 0xf) <= 3;
+    S->Present = TRUE;
+    if (ReadReg(Ctx, FG_ADDR, 0x00, 2, &C0) && (C0 & 0x08)) {     /* gauge Status bit 3: no battery */
+        S->Present = FALSE;
+    }
+    /*
+     * What the cable advertises (TCPCI CC_STATUS, as hakios.akita_battery.c reads it): when the phone is the sink
+     * (bit 4), the connected CC line's level: 1 USB default, 2 1.5 A, 3 3.0 A. Only 1.5/3 A sources raise the limit.
+     */
+    S->CableUa = 0;
+    if (S->Online && ReadReg(Ctx, TCPC_ADDR, TCPC_CC_STATUS, 1, &C1) && (C1 & 0x10)) {
+        ULONG Level = (C1 & 3) ? (C1 & 3) : ((C1 >> 2) & 3);
+
+        S->CableUa = Level == 3 ? 3000000 : Level == 2 ? 1500000 : 0;
+    }
     S->Valid = TRUE;
     return TRUE;
 }
@@ -316,14 +360,77 @@ static ULONG Mwh(ULONG Mah)
     return (ULONG)(((ULONG64)Mah * NOMINAL_MV) / 1000);
 }
 
+/*
+ * THE CHARGER'S INPUT CURRENT (hakios.akita_battery.c, input_limit_apply): what the charger may draw from the cable,
+ * CHG_CNFG_09 CHGIN_ILIM, set from what a USB-C source advertises (1.5 or 3.0 A, at most 2 A; a computer's 500 mA left
+ * to the chip), with the charger's input current loop (AICL, NO_AUTOIBUS clear) left on so it backs off by itself if
+ * the port gives less. AkIOS found that without it the phone drew more than the cable gave and drained on the charger
+ * (-774 mA at 3.37 V) until the USB link browned out; with AICL off VBUS sagged too. The register is write protected:
+ * CHG_CNFG_06 CHGPROT (bits 3:2) lifted for the write and put back. Under Ctx->Lock.
+ */
+static VOID InputLimit(PDEVICE_CONTEXT Ctx)
+{
+    const BATT_STATE *S = &Ctx->State;
+    ULONG Want = min(S->CableUa, ILIM_MAX_UA), Reg = 0, Prot = 0;
+    UCHAR Value;
+
+    if (!S->Online) {
+        Ctx->IlimSetUa = 0;                                         /* set again for the next cable */
+        return;
+    }
+    if (Want == 0 || Want == Ctx->IlimSetUa) {
+        return;
+    }
+    if (!ReadReg(Ctx, CHG_ADDR, CHG_CNFG_09, 1, &Reg) || !ReadReg(Ctx, CHG_ADDR, CHG_CNFG_06, 1, &Prot)) {
+        return;
+    }
+    Value = (UCHAR)(0x04 + (Want - 125000) / 25000);                /* bit 7 (NO_AUTOIBUS) clear: AICL on */
+    if (!WriteReg(Ctx, CHG_ADDR, CHG_CNFG_06, (UCHAR)(Prot | 0x0c)) || !WriteReg(Ctx, CHG_ADDR, CHG_CNFG_09, Value)) {
+        WriteReg(Ctx, CHG_ADDR, CHG_CNFG_06, (UCHAR)Prot);
+        TRACE("BILE", Reg, Prot);
+        return;
+    }
+    WriteReg(Ctx, CHG_ADDR, CHG_CNFG_06, (UCHAR)Prot);
+    Ctx->IlimSetUa = Want;
+    gDiag[7] = (gDiag[7] & 0xffffffffULL) | ((ULONG64)Value << 32) | ((ULONG64)Reg << 40);
+    TRACE("BILM", ((ULONG64)(Want / 1000) << 32) | Value, ((ULONG64)Reg << 32) | Prot);
+}
+
+/*
+ * AFTER A REPLUG (hakios.akita_battery.c, usb_repeater_check / usb_switch_connect): the MAX77759's BC1.2 charger
+ * detection takes D+/D- at every attach and nothing connects them to the USB PHY again unless told (Google's
+ * tcpci_max77759.c does it "always"): its end awaited (3 s at most), then USBSW_CTRL = 0x09. The eUSB2 repeater starts
+ * with its port 1 disabled once VBUS went: DISABLE_P1 cleared again. The bootloader leaves both right for the first
+ * cable, so nothing happens until a cable came back. (AkIOS also restarts its USB controller then; with Windows' own
+ * ufxsynopsys that part is not done here.) Under Ctx->Lock, passive level (it sleeps).
+ */
+static VOID AfterReplug(PDEVICE_CONTEXT Ctx)
+{
+    ULONG Bc = 0, Waited = 0, Cfg = 0;
+    LARGE_INTEGER Step;
+
+    Step.QuadPart = -100 * 10000LL;                                  /* 100 ms */
+    while (Waited < 3000 && ReadReg(Ctx, TCPC_ADDR, TCPC_BC_STATUS1, 1, &Bc) && (Bc & 3) == 0) {
+        KeDelayExecutionThread(KernelMode, FALSE, &Step);
+        Waited += 100;
+    }
+    WriteReg(Ctx, TCPC_ADDR, TCPC_USBSW_CTRL, USBSW_CONNECT);
+    if (ReadReg(Ctx, RPTR_ADDR, RPTR_GLOBAL_CONFIG, 1, &Cfg) && (Cfg & RPTR_DISABLE_P1)) {
+        WriteReg(Ctx, RPTR_ADDR, RPTR_GLOBAL_CONFIG, (UCHAR)(Cfg & ~RPTR_DISABLE_P1));
+    }
+    TRACE("BRPL", ((ULONG64)Waited << 32) | (Bc & 3), Cfg);
+}
+
 /* --- battery class callbacks (PASSIVE_LEVEL) --- */
 
 NTSTATUS BattQueryTag(PVOID Context, PULONG BatteryTag)
 {
     PDEVICE_CONTEXT Ctx = Context;
 
-    *BatteryTag = Ctx->Usable ? BATTERY_TAG : BATTERY_TAG_INVALID;
-    return Ctx->Usable ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+    BOOLEAN Here = Ctx->Usable && Ctx->State.Present;
+
+    *BatteryTag = Here ? BATTERY_TAG : BATTERY_TAG_INVALID;
+    return Here ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
 }
 
 static NTSTATUS PutString(PCWSTR Str, PVOID Buffer, ULONG BufferLength, PULONG ReturnedLength)
@@ -456,6 +563,11 @@ VOID BattTick(WDFTIMER Timer)
     WdfWaitLockAcquire(Ctx->Lock, NULL);
     Ok = Sample(Ctx);
     if (Ok) {
+        InputLimit(Ctx);
+        if (Ctx->State.Online && !Ctx->WasOnline) {
+            AfterReplug(Ctx);
+        }
+        Ctx->WasOnline = Ctx->State.Online;
         Power = PowerState(&Ctx->State);
         Notify = Ctx->State.SocPct != Ctx->LastSoc || Power != Ctx->LastPowerState;
         Ctx->LastSoc = Ctx->State.SocPct;
@@ -527,6 +639,10 @@ NTSTATUS BattPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
           ((ULONG64)(ULONG)Ctx->State.CurrentMa << 32) | (Ctx->State.Online | (Ctx->State.Charging << 1)));
     Ctx->LastSoc = Ctx->State.SocPct;
     Ctx->LastPowerState = PowerState(&Ctx->State);
+    Ctx->WasOnline = TRUE;                  /* the bootloader left the first cable connected */
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    InputLimit(Ctx);
+    WdfWaitLockRelease(Ctx->Lock);
 
     RtlZeroMemory(&Init, sizeof(Init));
     Init.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
