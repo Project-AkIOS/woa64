@@ -37,14 +37,17 @@
           <RegValue Name="BmrCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="btuxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="ByteCodeGenerator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="CallsApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="celluxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="CertEnrollCtrl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="CertInstaller.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="CloudStorageCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="cmd.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="CommsEnhancementApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="CspVpn.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="DateTimeCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="DebugMenu.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="DevicesFlow.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="dllhost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="DLMNotification.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="DrivingModeManager.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
@@ -57,6 +60,7 @@
           <RegValue Name="Dummy.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="DuPostUpdateUX.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="edpnotify.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="FieldMedic.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="fltMC.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="HeadlessHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="hfahost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
@@ -75,15 +79,28 @@
           <RegValue Name="livetoken.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="LockCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="MDILBinder.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="MessagingApplication.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="MeUx.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="mfpmp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.AAD.BrokerPlugin.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.CameraApp.WP.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.OneDrive.App.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.Photos.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.PrintDialog.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Microsoft.Wallet.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="MicrosoftEdge.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="MicrosoftEdgeCP.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="MiracastView.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="MuiUnattend.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="NabSanTrigger.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="NavBarCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="PeopleApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="PickerHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="PilotshubApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="powercfg.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="ProfileUpdateCPLHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="ProximitySharingApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="PurchaseApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="rdrleakdiag.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="RegionCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="SaveRingtone.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
@@ -100,6 +117,7 @@
           <RegValue Name="TaskHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="TaskSchUtil.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="tdlrecover.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="Time.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="TokenBrokerCookies.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="tzautoupdate_helper.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="userinit.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
@@ -113,11 +131,13 @@
           <RegValue Name="WiFiCPBrowserUX.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="Windows.Media.BackgroundPlayback.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="WinsockSec.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="WinStore.App.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="wlanext.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="WPNarrator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="WpPerfMonServer.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="WWAHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="XBFGenerator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
+          <RegValue Name="XboxIdp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
           <RegValue Name="ZMFTaskLaunch.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
         </RegKey>
         <RegKey KeyName="$(hklm.currentcontrolset)\Services\A32Hello">
