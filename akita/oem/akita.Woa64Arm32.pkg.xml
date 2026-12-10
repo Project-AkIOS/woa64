@@ -5,7 +5,9 @@
      file under SOFTWARE\Microsoft\Wow64\arm, else that key's default (wowarmhw.dll).
      Every ARM32 exe of the image (with the kit's guest packages) gets such a value: the stock wowarmhw.dll asks the kernel for AArch32 EL0 with
      svc #0xffff, the kernel's ERET to AArch32 is illegal on these cores and ends in BUGCHECK 2B (seen r17-r19, from
-     the 32-bit WerFault that WER started for a32hello). MS's default value is left as it is.
+     the 32-bit WerFault that WER started for a32hello). The key's default is set to wowarmsw.dll as well, by `ak images` in the built MainOS (PkgGen takes no empty
+     value name; ARM32 exception to the no-patching rule, user 2026-12-09), so Store-installed ARM32 apps with any exe name get it; without it, opening the Store
+     (WinStore.App.exe, unlisted) bugchecked the phone. The per-program values stay as an explicit list.
      SysArm32\forwarders\kernel32.dll: the 32-bit forwarder the image lacks (generated from the 64-bit one); the 32-bit
      ntdll loads it into every Win32 process.
      a32hello.exe: the first test, started once by the A32Hello service (delayed autostart, so a backend fault cannot stop the boot before OOBE); it leaves C:\Data\a32hello.txt and

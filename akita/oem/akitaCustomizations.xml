@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  akita's OEM customization answer file (MCSF ImageCustomizations): settings Microsoft's packages allow an OEM to
+  set through their CustomizationPolicy (\Windows\CustomizationPolicy\*.policy.xml in the image), instead of editing
+  the built registry. ImageApp reads it with /OEMCustomizationXML (tools/ak/woa64.py) and builds an OEM
+  customization package from it.
+-->
+<ImageCustomizations xmlns="http://schemas.microsoft.com/embedded/2004/10/ImageUpdate"
+                     Name="akitaCustomizations"
+                     Description="Pixel 8a (akita): device identity, touch screen size, USB role, RCS"
+                     Owner="AkiWP"
+                     OwnerType="OEM">
+  <Static>
+    <!-- DeviceTargetingInfo: who made the phone and what it is (Settings > About, MTP device info, telemetry) -->
+    <Settings Path="DeviceInfo/Static">
+      <Setting Name="PhoneManufacturer" Value="Google" />
+      <Setting Name="PhoneManufacturerDisplayName" Value="Google" />
+      <Setting Name="PhoneHardwareVariant" Value="akita" />
+      <Setting Name="PhoneROMLanguage" Value="0409" />
+    </Settings>
+    <Settings Path="DeviceInfo/Variant">
+      <Setting Name="PhoneManufacturerModelName" Value="akita" />
+      <Setting Name="PhoneModelName" Value="Pixel 8a" />
+    </Settings>
+    <!-- the touch screen covers Windows' whole 1440 x 3200 desktop (Woa64Display scales it onto the 1080 x 2400
+         panel): SYSTEM\TOUCH\SCREENPROPERTIES DisplayViewableWidth/Height -->
+    <Settings Path="Graphics/D3D/DisplayResolutionOverride">
+      <Setting Name="TouchPanelOverrideWidth" Value="1440" />
+      <Setting Name="TouchPanelOverrideHeight" Value="3200" />
+    </Settings>
+    <!-- the DWC3 is a USB device only on Windows (no role detection): 2 = peripheral only -->
+    <Settings Path="UsbDualRole">
+      <Setting Name="RoleSwitchMode" Value="2" />
+    </Settings>
+    <!-- no RCS (rich messaging) on a phone whose radio Windows does not use -->
+    <Settings Path="CellCore/PerDevice/RCS">
+      <Setting Name="SystemEnabled" Value="0" />
+    </Settings>
+  </Static>
+</ImageCustomizations>
