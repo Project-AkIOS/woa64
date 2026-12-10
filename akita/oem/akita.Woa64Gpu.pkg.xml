@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Gpu: Mali-G715 stage-1 probe (ACPI\AKWP0008): power status, identity, reset, L2, memory probe. Not a display or render driver. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Gpu">
+  <Components>
+    <Driver InfSource="Woa64Gpu\Woa64Gpu.inf">
+      <Reference Source="Woa64Gpu\Woa64Gpu.sys"/>
+      <Files>
+        <File Source="Woa64Gpu\Woa64Gpu.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>

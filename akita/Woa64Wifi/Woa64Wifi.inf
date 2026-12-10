@@ -1,0 +1,66 @@
+;
+; Woa64Wifi: the Pixel 8a Wi-Fi chip (BCM4383 on PCIe channel 1), stage 1: link bring-up and firmware start (KMDF)
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   =
+CatalogFile = Woa64Wifi.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Woa64Wifi.sys = 1
+
+[Manufacturer]
+%Manufacturer% = Akita, NTARM64
+
+[Akita.NTARM64]
+%Woa64Wifi.DeviceDesc% = Woa64Wifi_Inst, ACPI\AKWP0009
+
+[Woa64Wifi_Inst.NT]
+CopyFiles = Woa64Wifi_Files
+
+[Woa64Wifi_Files]
+Woa64Wifi.sys
+
+[Woa64Wifi_Inst.NT.Services]
+AddService = Woa64Wifi, 0x00000002, Woa64Wifi_Service
+
+[Woa64Wifi_Service]
+DisplayName    = %Woa64Wifi.SvcDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %12%\Woa64Wifi.sys
+AddReg         = Woa64Wifi_Parameters
+
+; MonitorTrace: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor.
+; Steps: perform steps 1 to N of the bring-up (see Woa64Wifi.c; 0: touch nothing, 1: reads only, 5: the link and the
+; chip's identity, 7: the chip's ARM halted, 9: firmware started -- needs the two files in drivers\Woa64Wifi).
+[Woa64Wifi_Parameters]
+HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+HKR, "Parameters", "Steps", %REG_DWORD%, 0x00000007
+
+[Woa64Wifi_Inst.NT.Wdf]
+KmdfService = Woa64Wifi, Woa64Wifi_WdfSect
+
+[Woa64Wifi_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider             = "Akita WoA"
+Manufacturer         = "Google"
+DiskName             = "Woa64Wifi installation disk"
+Woa64Wifi.DeviceDesc = "Wi-Fi (BCM4383, Pixel 8a)"
+Woa64Wifi.SvcDesc    = "Pixel 8a Wi-Fi"
+REG_DWORD            = 0x00010001

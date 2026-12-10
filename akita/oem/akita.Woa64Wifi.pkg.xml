@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Wifi: BCM4383 Wi-Fi stage 1 (ACPI AKWP0009): PCIe link, chip id, firmware download (INF Steps). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Wifi">
+  <Components>
+    <Driver InfSource="Woa64Wifi\Woa64Wifi.inf">
+      <Reference Source="Woa64Wifi\Woa64Wifi.sys"/>
+      <Files>
+        <File Source="Woa64Wifi\Woa64Wifi.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+    </Driver>
+  </Components>
+</Package>
