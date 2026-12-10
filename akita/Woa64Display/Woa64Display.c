@@ -10,8 +10,9 @@
  * The mode is not the panel's. Windows 10 Mobile's shell (UIXMobile.dll) lays out for a fixed list of screen sizes,
  * each with its own asset DLLs, and the image has the assets of one: 1440 x 2560. On akita's 1080 x 2400 panel that
  * layout does not fit (a quarter of it is off the right edge, the navigation bar below the bottom). So on a panel
- * 1080 wide the desktop is 1440 x 2560 and what Windows draws is shown reduced 4:3, 1080 x 1920, in the middle of
- * the panel with a black band of 240 lines above and below. Any other panel gets its own size, unscaled.
+ * 1080 wide the desktop is 1440 wide (the assets' width) and as tall as the panel at the same 4:3 reduction:
+ * 1440 x 3200 on akita's 1080 x 2400, the whole panel (until r49 it was 1440 x 2560 shown as 1080 x 1920 between
+ * two black bands of 240 lines). Any other panel gets its own size, unscaled.
  */
 
 #include <ntddk.h>
@@ -25,7 +26,7 @@
 
 /* the desktop of a panel SCALED_PANEL_WIDTH wide (4 desktop pixels on 3 panel pixels) */
 #define DESK_WIDTH         1440
-#define DESK_HEIGHT        2560
+#define DESK_HEIGHT        2560                     /* the shell's asset size; the desktop may be taller */
 #define SCALED_PANEL_WIDTH (DESK_WIDTH / 4 * 3)
 #define SCALED_HEIGHT      (DESK_HEIGHT / 4 * 3)
 
@@ -295,6 +296,7 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
     TRACE("SPDO", Status, ((ULONG64)Info.Width << 32) | Info.Height);
     TRACE("SPD2", Info.PhysicAddress.QuadPart, ((ULONG64)Info.Pitch << 32) | (ULONG)Info.ColorFormat);
     if (NT_SUCCESS(Status) && Info.Width != 0 && Info.Height != 0 && Info.PhysicAddress.QuadPart != 0 &&
+        Info.Pitch >= Info.Width * FB_BPP &&
         (Info.ColorFormat == D3DDDIFMT_A8R8G8B8 || Info.ColorFormat == D3DDDIFMT_X8R8G8B8)) {
         Dev->Width = Info.Width;
         Dev->Height = Info.Height;
@@ -313,11 +315,12 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
     if (Dev->Width == SCALED_PANEL_WIDTH && Dev->Height >= SCALED_HEIGHT) {
         Dev->Scaled = TRUE;
         Dev->DeskWidth = DESK_WIDTH;
-        Dev->DeskHeight = DESK_HEIGHT;
-        Dev->OffsetY = (Dev->Height - SCALED_HEIGHT) / 2;
+        Dev->DeskHeight = Dev->Height / 3 * 4;      /* the whole panel: 2400 lines -> 3200 */
+        Dev->OffsetY = (Dev->Height - Dev->DeskHeight / 4 * 3) / 2;
     }
     TRACE("DESK", ((ULONG64)Dev->DeskWidth << 32) | Dev->DeskHeight, Dev->OffsetY);
     Dev->FbSize = (SIZE_T)Dev->Pitch * Dev->Height;
+    Dev->BandsCleared = FALSE;          /* a restart clears the bands again */
     Dev->Fb = (PUCHAR)MmMapIoSpaceEx(Dev->FbPhys, Dev->FbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     TRACE("SMAP", Dev->Fb, Dev->FbSize);
     if (Dev->Fb == NULL) {
@@ -413,20 +416,20 @@ static NTSTATUS Woa64QueryChildStatus(IN_CONST_PVOID MiniportDeviceContext, INOU
 }
 
 /*
- * The monitor descriptor (EDID 1.4) of the scaled picture: 1440 x 2560 on 64 mm x 113 mm, the part of akita's 6.1"
- * panel the picture covers. Windows takes the physical size from it; without one it assumes a desktop monitor
+ * The monitor descriptor (EDID 1.4) of the scaled picture: 1440 x 3200 on 64 mm x 142 mm, the whole of akita's 6.1"
+ * panel. Windows takes the physical size from it; without one it assumes a desktop monitor
  * (96 dpi) and draws its UI at 100 %, a quarter of the size a phone of this resolution gets. Manufacturer "AKI",
  * one detailed timing (60 Hz), name "akita panel". Generated, checksum included.
  */
 static const UCHAR gScaledEdid[128] = {
     0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x05, 0x69, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x24, 0x01, 0x04, 0x80, 0x06, 0x0B, 0x78, 0x02, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
+    0x00, 0x24, 0x01, 0x04, 0x80, 0x06, 0x0E, 0x78, 0x02, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
     0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x80, 0x61, 0xA0, 0xA0, 0x50, 0x00, 0x28, 0xA0, 0x30, 0x20,
-    0x35, 0x00, 0x40, 0x71, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x61, 0x6B, 0x69,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x80, 0x79, 0xA0, 0xA0, 0x50, 0x80, 0x28, 0xC0, 0x30, 0x20,
+    0x3A, 0x00, 0x40, 0x8E, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x61, 0x6B, 0x69,
     0x74, 0x61, 0x20, 0x70, 0x61, 0x6E, 0x65, 0x6C, 0x0A, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3B,
 };
 
 static NTSTATUS Woa64QueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG ChildUid,
@@ -818,7 +821,7 @@ static NTSTATUS APIENTRY Woa64PresentDisplayOnly(IN_CONST_HANDLE hAdapter,
         if (Trace) { TRACE("PRSX", 0, __LINE__); }
         return STATUS_SUCCESS;
     }
-    if (P->BytesPerPixel != FB_BPP || P->Pitch <= 0) {
+    if (P->BytesPerPixel != FB_BPP || P->Pitch <= 0 || (ULONG)P->Pitch < Dev->DeskWidth * FB_BPP) {
         if (Trace) { TRACE("PRSX", STATUS_INVALID_PARAMETER, __LINE__); }
         return STATUS_INVALID_PARAMETER;
     }

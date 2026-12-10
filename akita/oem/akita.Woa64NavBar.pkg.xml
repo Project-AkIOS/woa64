@@ -9,6 +9,32 @@
         <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar">
           <RegValue Name="SoftwareModeEnabled" Value="00000001" Type="REG_DWORD"/>
         </RegKey>
+        <!-- the shell looks its soft navigation bar up by screen size: 1440x3200 (Woa64Display's desktop) gets the
+             1440x2560 values -->
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar\1440x3200">
+          <RegValue Name="Height" Value="000000A0" Type="REG_DWORD"/>
+          <RegValue Name="SeparatorHeight" Value="00000003" Type="REG_DWORD"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar\1440x3200\Back">
+          <RegValue Name="HitTestMargins" Value="18,0,18,0" Type="REG_SZ"/>
+          <RegValue Name="Margins" Value="222,0,0,0" Type="REG_SZ"/>
+          <RegValue Name="Width" Value="000000A0" Type="REG_DWORD"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar\1440x3200\Hide">
+          <RegValue Name="HitTestMargins" Value="15,0,-12,0" Type="REG_SZ"/>
+          <RegValue Name="Margins" Value="15,0,0,0" Type="REG_SZ"/>
+          <RegValue Name="Width" Value="000000A0" Type="REG_DWORD"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar\1440x3200\Search">
+          <RegValue Name="HitTestMargins" Value="18,0,18,0" Type="REG_SZ"/>
+          <RegValue Name="Margins" Value="258,0,0,0" Type="REG_SZ"/>
+          <RegValue Name="Width" Value="000000A0" Type="REG_DWORD"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Shell\NavigationBar\1440x3200\Start">
+          <RegValue Name="HitTestMargins" Value="18,0,18,0" Type="REG_SZ"/>
+          <RegValue Name="Margins" Value="258,0,0,0" Type="REG_SZ"/>
+          <RegValue Name="Width" Value="000000A0" Type="REG_DWORD"/>
+        </RegKey>
       </RegKeys>
     </OSComponent>
   </Components>

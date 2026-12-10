@@ -5,7 +5,7 @@
  * A port of AkIOS' hakios.akita_touch.c and hakios.akita_acpm.c, which work on this phone:
  *   - the chip's supplies through Google's power firmware (ACPM, PMIC channel 2): S2MPG14 LDO4M (AVDD, 3.0 V) and
  *     LDO25M (DVDD, 1.8 V), the reset pin (gpp21-2) low around it, then high; when both are on already (a cold boot:
- *     the bootloader) only the reset pin is made an output (with a reset pulse if it was not one yet);
+ *     the bootloader, or a forced reset out of Windows) the reset pin is made an output and pulsed;
  *   - USI2's clock (CMU_HSI0: mux to the 24.576 MHz crystal, divider 1, gates held on), the USI block in SPI mode, the
  *     controller (Samsung s3c64xx: polled, 8-bit, mode 0, chip select by hand);
  *   - the Goodix protocol: the chip's description (where its touch report is, how long a finger's record is), the
@@ -16,9 +16,11 @@
  * sysreg_hsi0 (0x11021000), the gpn0 pin bank (0x15060000), the gpp21 pin bank's controller (0x10C40000), ACPM's
  * mailbox (0x15110000) and ACPM's SRAM (0x15700000).
  *
- * Windows gets a touch screen digitizer of five contacts. The desktop is not the panel: Woa64Display shows Windows'
- * 1440 x 2560 reduced to 1080 x 1920 in the middle of the 1080 x 2400 panel (bands of 240 lines above and below), so a
- * touch's panel position is mapped into that picture (a touch on a band counts as on the picture's nearest edge).
+ * Windows gets a touch screen digitizer of five contacts. Woa64Display shows Windows' 1440 x 3200 desktop reduced to
+ * the whole 1080 x 2400 panel, so a touch's panel position maps straight onto the desktop (until r51 the picture was
+ * 1080 x 1920 between bands of 240 lines, PICTURE_TOP/PICTURE_HEIGHT below).
+ * The digitizer's physical size (6.40 x 14.20 cm) must match Woa64Display's EDID: with r50's taller desktop it
+ * still said 11.30 cm and Windows accepted every report but routed none to the screen.
  * Parameters\Flip: 1 mirrors left-right, 2 top-bottom.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -26,6 +28,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <vhf.h>
+NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
 /* ---- bring-up tracing ---------------------------------------------------------------------------------------------- */
 
@@ -120,8 +123,8 @@ static const SIZE_T gRegionSize[R_COUNT] = { 0x100, 0x2000, 0x1000, 0x1000, 0x10
 #define HID_CONTACTS            5
 #define HID_LOGICAL_MAX         32767
 #define PANEL_HEIGHT            2400            /* the panel's lines, and the picture's place on it (Woa64Display) */
-#define PICTURE_TOP             240
-#define PICTURE_HEIGHT          1920
+#define PICTURE_TOP             0
+#define PICTURE_HEIGHT          2400
 
 typedef struct _DEVICE_CONTEXT {
     volatile UCHAR *Reg[R_COUNT];
@@ -140,6 +143,12 @@ typedef struct _DEVICE_CONTEXT {
     ULONG           ReadFails, BadRun;      /* in a row: the chip's health */
     ULONG64         LastTouch;              /* when the last valid touch report came (us) */
     ULONG64         ScanStart;
+    KSPIN_LOCK      HidLock;                /* the queue below and Ready */
+    BOOLEAN         Ready;                  /* hidclass has a read posted (EvtVhfReadyForNextReadReport) */
+    ULONG           QHead, QCount;
+    UCHAR           Queue[32][1 + 6 * HID_CONTACTS + 2 + 1];
+    ULONG           Reads, Submitted, Queued, Dropped;
+    UCHAR           LiftSource;             /* why the next contact-up happens (TUP's second value) */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -244,6 +253,44 @@ static NTSTATUS AcpmXfer(PDEVICE_CONTEXT Ctx, ULONG Channel, ULONG Cmd[4])
     }
 }
 
+/*
+ * ACPM's PMIC channel (2) is used by Woa64Touch (the touch chip's supplies) and Woa64Thermal (the board's
+ * thermistors): one request at a time on its queues, between the two drivers, by a named synchronization event in
+ * \KernelObjects (there from the kernel's start; \BaseNamedObjects comes later). Created by whichever driver gets
+ * there first; if it cannot be, requests go unlocked (traced once).
+ */
+static PKEVENT gPmicLock;
+static HANDLE gPmicLockHandle;
+static LONG gPmicTimeouts;
+
+static BOOLEAN PmicLock(VOID)
+{
+    LARGE_INTEGER Timeout;
+
+    if (gPmicLock == NULL) {
+        UNICODE_STRING Name;
+
+        RtlInitUnicodeString(&Name, L"\\KernelObjects\\Woa64AcpmPmic");
+        gPmicLock = IoCreateSynchronizationEvent(&Name, &gPmicLockHandle);
+        if (gPmicLock == NULL) {
+            return TRUE;                /* no lock: the request goes alone */
+        }
+    }
+    Timeout.QuadPart = -5000000;        /* 500 ms: the other driver's request takes at most 100 ms */
+    if (KeWaitForSingleObject(gPmicLock, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS) {
+        gPmicTimeouts++;    /* the other driver lost its unlock (it has no owner): go on; this request's unlock
+                               puts the lock back, instead of every later request failing */
+    }
+    return TRUE;
+}
+
+static VOID PmicUnlock(VOID)
+{
+    if (gPmicLock != NULL) {
+        KeSetEvent(gPmicLock, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 /* a PMIC register: word 0 bus (15:12), block (11:8), register (7:0); word 1 function (0 read, 1 write), value, mask */
 static NTSTATUS PmicXfer(PDEVICE_CONTEXT Ctx, BOOLEAN Write, ULONG Reg, UCHAR *Value)
 {
@@ -252,7 +299,11 @@ static NTSTATUS PmicXfer(PDEVICE_CONTEXT Ctx, BOOLEAN Write, ULONG Reg, UCHAR *V
 
     Cmd[0] = (PMIC_MAIN << 12) | (PMIC_REGULATORS << 8) | (Reg & 0xff);
     Cmd[1] = (Write ? 1u : 0u) | ((ULONG)*Value << 8) | (0xffu << 16);
+    if (!PmicLock()) {
+        return STATUS_DEVICE_BUSY;
+    }
     Status = AcpmXfer(Ctx, PMIC_CHANNEL, Cmd);
+    PmicUnlock();
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
@@ -309,20 +360,16 @@ static VOID TouchPower(PDEVICE_CONTEXT Ctx)
         }
         return;
     }
-    if ((Avdd & (LDO_ON | 0x3f)) == (LDO_ON | L4M_3V0) && (Dvdd & LDO_ON)) {
-        /* powered already (the bootloader after a cold boot): the reset pin may still be an input */
-        BOOLEAN Fixed = ResetPinOutput(Ctx);
-
-        if (!Fixed && !(Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & (1u << PIN_RESET_BIT))) {
-            Fixed = TRUE;               /* an output driven low (held in reset, e.g. by our own D0 exit) */
-        }
-        if (Fixed) {
-            SleepMs(2);
-            Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
-            SleepMs(100);               /* the chip's own start */
-        }
-        TRACE("TPWA", Avdd, ((ULONG64)Fixed << 16) | Dvdd);
-        return;
+    if (Avdd & Dvdd & LDO_ON) {
+        /* powered already (the bootloader after a cold boot, a warm restart): the same full cycle as from off, so
+         * every start is alike (a cold boot only pulsed reset and touch worked; warm from Android it powered on
+         * from off): reset low, both supplies off, 50 ms */
+        (void)ResetPinOutput(Ctx);
+        Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
+        (void)PmicUpdate(Ctx, S2MPG14_L25M_CTRL, LDO_ON, 0);
+        (void)PmicUpdate(Ctx, S2MPG14_L4M_CTRL, LDO_ON, 0);
+        SleepMs(50);
+        TRACE("TPWO", Avdd, Dvdd);
     }
     if (!ResetPinOutput(Ctx)) {
         Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) & ~(1u << PIN_RESET_BIT));
@@ -334,10 +381,10 @@ static VOID TouchPower(PDEVICE_CONTEXT Ctx)
     if (NT_SUCCESS(Status)) {
         Status = PmicUpdate(Ctx, S2MPG14_L25M_CTRL, LDO_ON, LDO_ON);
     }
-    SleepMs(20);
+    SleepMs(5);
     Wr(Ctx, R_PIN_RESET, PIN_RESET_DAT, Rd(Ctx, R_PIN_RESET, PIN_RESET_DAT) | (1u << PIN_RESET_BIT));
     TRACE("TPWR", Status, ((ULONG64)Avdd << 8) | Dvdd);
-    SleepMs(100);                       /* the chip's own start */
+    SleepMs(200);                       /* the chip's own start */
 }
 
 static VOID TouchReset(PDEVICE_CONTEXT Ctx)
@@ -578,7 +625,7 @@ static BOOLEAN GoodixCommand(PDEVICE_CONTEXT Ctx, UCHAR Command, const UCHAR *Da
     0x35, 0x00,                                                             \
     0x46, 0x80, 0x02,       /*   Physical Maximum (6.40 cm) */              \
     0x09, 0x30, 0x81, 0x02, /*   Usage (X) */                               \
-    0x46, 0x6A, 0x04,       /*   Physical Maximum (11.30 cm) */             \
+    0x46, 0x8C, 0x05,       /*   Physical Maximum (14.20 cm) */             \
     0x09, 0x31, 0x81, 0x02, /*   Usage (Y) */                               \
     0xC0
 
@@ -605,12 +652,18 @@ static const UCHAR gReportDescriptor[] = {
     0xC0
 };
 
+static LONG gFeatureTraces;
+
 static VOID HidGetFeature(PVOID Context, VHFOPERATIONHANDLE Op, PVOID Unused, PHID_XFER_PACKET Packet)
 {
     PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
     NTSTATUS Status = STATUS_INVALID_PARAMETER;
 
     UNREFERENCED_PARAMETER(Unused);
+    /* win32k reads report 2 when it opens the touch collection: this trace says whether the input stack attached */
+    if (InterlockedIncrement(&gFeatureTraces) <= 8) {
+        TRACE("TFEA", Packet->reportId, Packet->reportBufferLen);
+    }
     if (Packet->reportId == 2 && Packet->reportBufferLen >= 2) {
         Packet->reportBuffer[0] = 2;
         Packet->reportBuffer[1] = HID_CONTACTS;
@@ -620,20 +673,59 @@ static VOID HidGetFeature(PVOID Context, VHFOPERATIONHANDLE Op, PVOID Unused, PH
     UNREFERENCED_PARAMETER(Ctx);
 }
 
-static VOID HidPost(PDEVICE_CONTEXT Ctx)
+static LONG gPostTraces;                /* THID/TPOS traces so far (the first touches of a boot) */
+static LONG gRefusedTraces;            /* THRF: reports VHF refused */
+static LONG gEdgeTraces;                /* TDWN/TUP: every contact down and up, the whole boot */
+
+/* queued reports to Windows, oldest first, one per read hidclass has posted; only the touch thread calls this, and
+ * the lock is not held while VhfReadReportSubmit runs (it may call HidReadyForNext) */
+static VOID HidDrain(PDEVICE_CONTEXT Ctx)
 {
     HID_XFER_PACKET Packet;
-    ULONG id, n = 0;
-    UCHAR *R = Ctx->HidReport;
+    UCHAR Report[sizeof(Ctx->HidReport)];
+    KIRQL Irql;
+
+    for (;;) {
+        NTSTATUS St;
+
+        KeAcquireSpinLock(&Ctx->HidLock, &Irql);
+        if (!Ctx->Ready || Ctx->QCount == 0 || Ctx->Vhf == NULL) {
+            KeReleaseSpinLock(&Ctx->HidLock, Irql);
+            return;
+        }
+        Ctx->Ready = FALSE;
+        RtlCopyMemory(Report, Ctx->Queue[Ctx->QHead], sizeof(Report));
+        Ctx->QHead = (Ctx->QHead + 1) % RTL_NUMBER_OF(Ctx->Queue);
+        Ctx->QCount--;
+        Ctx->Submitted++;
+        KeReleaseSpinLock(&Ctx->HidLock, Irql);
+        Packet.reportBuffer = Report;
+        Packet.reportBufferLen = sizeof(Report);
+        Packet.reportId = 1;
+        St = VhfReadReportSubmit(Ctx->Vhf, &Packet);
+        if (!NT_SUCCESS(St) && InterlockedIncrement(&gRefusedTraces) <= 8) {
+            TRACE("THRF", (ULONG)St, 0);
+        }
+    }
+}
+
+static VOID HidPost(PDEVICE_CONTEXT Ctx)
+{
+    ULONG id, n = 0, Pass;
+    UCHAR *R = Ctx->HidReport, Sent[HID_CONTACTS];
 
     RtlZeroMemory(R, sizeof(Ctx->HidReport));
     R[0] = 1;
+    /* contacts Windows was told are down first (moved or lifted), then new ones while there is room: a sixth finger
+     * waits, rather than pushing a reported one out of the report without its lift (a stuck contact) */
+    for (Pass = 0; Pass < 2; Pass++)
     for (id = 0; id < GOODIX_MAX_TOUCHES && n < HID_CONTACTS; id++) {
         UCHAR *F;
 
-        if (!Ctx->Contact[id].Down && !Ctx->Contact[id].Seen) {
+        if (Pass == 0 ? !Ctx->Contact[id].Down : (Ctx->Contact[id].Down || !Ctx->Contact[id].Seen)) {
             continue;
         }
+        Sent[n] = (UCHAR)id;
         F = R + 1 + 6 * n++;
         F[0] = (Ctx->Contact[id].Seen ? 1 : 0) | 2;     /* tip (a contact lifted is reported once, tip up), confidence */
         F[1] = (UCHAR)id;
@@ -652,10 +744,49 @@ static VOID HidPost(PDEVICE_CONTEXT Ctx)
     if (n == 0 || Ctx->Vhf == NULL) {
         return;
     }
-    Packet.reportBuffer = R;
-    Packet.reportBufferLen = sizeof(Ctx->HidReport);
-    Packet.reportId = 1;
-    (void)VhfReadReportSubmit(Ctx->Vhf, &Packet);
+    for (id = 0; id < n; id++) {
+        BOOLEAN Was = Ctx->Contact[Sent[id]].Down, Now = Ctx->Contact[Sent[id]].Seen;
+
+        if (Was != Now && gEdgeTraces < 400) {
+            gEdgeTraces++;
+            if (Now) {
+                TRACE("TDWN", Sent[id], ((ULONG64)Ctx->Contact[Sent[id]].X << 16) | Ctx->Contact[Sent[id]].Y);
+            } else {
+                TRACE("TUP ", Sent[id], Ctx->LiftSource);
+            }
+        }
+        Ctx->Contact[Sent[id]].Down = Now;      /* what Windows now thinks */
+    }
+    {
+        KIRQL Irql;
+
+        KeAcquireSpinLock(&Ctx->HidLock, &Irql);
+        if (Ctx->QCount < RTL_NUMBER_OF(Ctx->Queue)) {
+            RtlCopyMemory(Ctx->Queue[(Ctx->QHead + Ctx->QCount) % RTL_NUMBER_OF(Ctx->Queue)], R, sizeof(Ctx->HidReport));
+            Ctx->QCount++;
+            Ctx->Queued++;
+        } else {
+            Ctx->Dropped++;             /* hidclass not reading: Windows is not taking touches at all */
+        }
+        KeReleaseSpinLock(&Ctx->HidLock, Irql);
+        if (gPostTraces < 24) {         /* the first reports of a boot */
+            gPostTraces++;
+            TRACE("THID", n, ((ULONG64)R[4] << 8 | R[3]) << 16 | ((ULONG64)R[6] << 8 | R[5]));
+        }
+    }
+    HidDrain(Ctx);
+}
+
+/* hidclass posted a read. Only noted here: VhfReadReportSubmit may call this from inside itself */
+static VOID HidReadyForNext(PVOID Context)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&Ctx->HidLock, &Irql);
+    Ctx->Reads++;
+    Ctx->Ready = TRUE;
+    KeReleaseSpinLock(&Ctx->HidLock, Irql);
 }
 
 /* a finger's panel position, mapped into the picture of the desktop (0 .. HID_LOGICAL_MAX) */
@@ -696,13 +827,14 @@ static VOID GoodixReport(PDEVICE_CONTEXT Ctx, const UCHAR *Touches, ULONG Count)
             continue;
         }
         MapPoint(Ctx, Le16(T + 2), Le16(T + 4), &Ctx->Contact[id].X, &Ctx->Contact[id].Y);
+        if (gPostTraces < 24) {         /* the chip's position (panel units) and where it maps to (HID units) */
+            TRACE("TPOS", ((ULONG64)Le16(T + 2) << 16) | Le16(T + 4), ((ULONG64)Ctx->Contact[id].X << 16) | Ctx->Contact[id].Y);
+        }
         Ctx->Contact[id].Seen = TRUE;
     }
     Ctx->LastTouch = MicrosNow();
-    HidPost(Ctx);
-    for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
-        Ctx->Contact[id].Down = Ctx->Contact[id].Seen;
-    }
+    Ctx->LiftSource = 0;
+    HidPost(Ctx);                       /* (it keeps Down: what Windows was told) */
 }
 
 /* every contact Windows thinks is down: lifted (after a reset, a lost chip, a stop) */
@@ -716,8 +848,12 @@ static VOID ReleaseAll(PDEVICE_CONTEXT Ctx)
         Ctx->Contact[id].Seen = FALSE;
     }
     if (Any) {
+        if (Ctx->LiftSource == 0) {
+            Ctx->LiftSource = 3;
+        }
         HidPost(Ctx);
     }
+    Ctx->LiftSource = 0;
     for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
         Ctx->Contact[id].Down = FALSE;
     }
@@ -756,6 +892,8 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
     Count = R[2] & 0xf;
     if ((R[0] & GOODIX_STATUS_TOUCH) && Count > 2 && Count <= GOODIX_MAX_TOUCHES &&
         !GoodixRead(Ctx, Ctx->TouchAddress + First, R + First, Ctx->PointLength * Count + 2 - (First - GOODIX_HEADER))) {
+        Ctx->ReadFails++;
+        GoodixWrite(Ctx, Ctx->TouchAddress, &Zero, 1);
         return FALSE;
     }
     GoodixWrite(Ctx, Ctx->TouchAddress, &Zero, 1);
@@ -775,6 +913,10 @@ static BOOLEAN GoodixPoll(PDEVICE_CONTEXT Ctx)
         return TRUE;
     }
     if (!(R[0] & GOODIX_STATUS_TOUCH)) {
+        if (AnyDown(Ctx)) {
+            Ctx->LiftSource = 1;
+            ReleaseAll(Ctx);
+        }
         return TRUE;
     }
     if (Count > GOODIX_MAX_TOUCHES || (Count && !ChecksumOk(R + GOODIX_HEADER, Count * Ctx->PointLength + 2))) {
@@ -882,6 +1024,7 @@ static VOID TouchThread(PVOID Context)
             if (KeWaitForSingleObject(&Ctx->Stop, Executive, KernelMode, FALSE, FastNow ? &Fast : &Poll) == STATUS_SUCCESS) {
                 goto Out;
             }
+            HidDrain(Ctx);
             if (InterruptLineLow(Ctx) || FastNow || ++Idle >= 125) {
                 Idle = 0;
                 if (GoodixPoll(Ctx)) {
@@ -892,6 +1035,7 @@ static VOID TouchThread(PVOID Context)
             /* the chip reports every scan while touched: a second without a report = the finger is gone for us */
             if (AnyDown(Ctx) && Now - Ctx->LastTouch > 1000000) {
                 TRACE("TLFT", Ctx->Reports, Ctx->Polls);
+                Ctx->LiftSource = 2;
                 ReleaseAll(Ctx);
             }
             /* health: transfers failing, or garbage, in a row; or the chip silent at the periodic check */
@@ -907,6 +1051,10 @@ static VOID TouchThread(PVOID Context)
             }
             if (++Tick % 15000 == 0) {
                 TRACE("TSTA", ((ULONG64)Ctx->Reports << 32) | Ctx->Polls, Ctx->Bad);
+            }
+            if (Tick % 1250 == 0 && (Ctx->Submitted | Ctx->Queued | Ctx->Dropped) != 0 && Tick <= 1250 * 60) {
+                /* hidclass reads posted, reports handed over; queued, dropped (the first ~10 minutes, every ~10 s) */
+                TRACE("TVRD", ((ULONG64)Ctx->Reads << 32) | Ctx->Submitted, ((ULONG64)Ctx->Queued << 32) | Ctx->Dropped);
             }
         }
         if (Recoveries++ < 8) {
@@ -998,11 +1146,12 @@ NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         return Status;
     }
     Status = ObReferenceObjectByHandle(Handle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->Thread, NULL);
-    ZwClose(Handle);
     if (!NT_SUCCESS(Status)) {
-        KeSetEvent(&Ctx->Stop, IO_NO_INCREMENT, FALSE);     /* no handle to wait on it: at least it ends */
+        KeSetEvent(&Ctx->Stop, IO_NO_INCREMENT, FALSE);     /* ended, and waited for: it must not outlive the mappings */
+        ZwWaitForSingleObject(Handle, FALSE, NULL);
         Ctx->Thread = NULL;
     }
+    ZwClose(Handle);
     TRACE("TD0 ", Status, 0);
     return Status;
 }
@@ -1060,6 +1209,7 @@ NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     Ctx = GetContext(Device);
     KeInitializeEvent(&Ctx->Stop, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&Ctx->HidLock);
     Ctx->PointLength = 8;
     Ctx->MaxX = 1080;
     Ctx->MaxY = PANEL_HEIGHT;
@@ -1068,6 +1218,7 @@ NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
                     (PUCHAR)gReportDescriptor);
     Config.VhfClientContext = Ctx;
     Config.EvtVhfAsyncOperationGetFeature = HidGetFeature;
+    Config.EvtVhfReadyForNextReadReport = HidReadyForNext;
     Config.VendorID = 0x18D1;           /* Google */
     Config.ProductID = 0x4B02;
     Status = VhfCreate(&Config, &Ctx->Vhf);
