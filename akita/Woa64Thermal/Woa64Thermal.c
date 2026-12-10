@@ -2,7 +2,7 @@
  * Woa64Thermal: the Pixel 8a's (akita) SoC temperatures, watched, and an orderly power-off for a phone getting too hot.
  *
  * Windows has nothing else that would: no thermal zone, no throttling (the processors run at the clocks Google's
- * bootloader left, 1328/1065/1164 MHz, nothing scales them). A port of AkIOS' hakios.akita_thermal.c, which works on
+ * bootloader left, 1328/1065/1164 MHz, until the DVFS part below scales them). A port of AkIOS' hakios.akita_thermal.c, which works on
  * this phone:
  *
  *   - the sensors: zuma's TMU blocks (BIG 0, MID 1, LITTLE 2, G3D 3, ISP 4, TPU 5, AUR 6), read by ACPM, Google's power
@@ -19,8 +19,13 @@
  * SRAM (0x15700000), the mailbox's doorbell (0x15110000, INTGR1), the answer of the same sequence number polled for in
  * the other queue. Woa64Touch owns those two ranges as ACPI resources (it switches the touch chip's supplies through
  * ACPM's PMIC channel, 2); this driver maps them by their fixed addresses instead of claiming them a second time, and
- * uses only the TMU channel, 9: each channel has its own queues and doorbell bit, so the two drivers never share one.
- * (Not yet here, because it needs channel 2 next to Woa64Touch: the board's thermistors and Android's skin estimate.)
+ * uses the TMU channel, 9, and the PMIC channel, 2, which Woa64Touch uses too: requests on channel 2 are serialized
+ * between the two drivers by a named event (PmicLock).
+ *   - the board: the sub-PMIC's eight thermistors and Android's skin estimate from them (LookBoard), every 2 s; the
+ *     stops (three readings in a row, as AkIOS): the skin at or above 55 C (Android shuts down at its severity 6, 55 C),
+ *     soc_therm at or above 58 C (its critical trip in the device tree). The first board reading and each new skin
+ *     band (5 C from 40) are traced: TBRD (thermistors in whole degrees, one byte each), TSKN.
+ *   - the CPU clocks: a governor on ACPM channel 0 (DVFS, see below), capped when the SoC or the skin is hot.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -54,6 +59,19 @@
 #define POLL_MS             2000
 #define STOP_C              100
 #define STOP_READS          3
+#define PMIC_CHANNEL        2
+#define SUBPMIC_BUS         1
+#define METER_TYPE          0x0a
+#define METER_CTRL3         0x0a
+#define METER_CTRL5         0x0c
+#define METER_NTC0          0xd4
+#define NNTC                8
+#define SKIN_STOP_MC        55000
+#define SOC_THERM_STOP_MC   58000
+#define DVFS_CHANNEL        0
+#define DVFS_PERIOD_MS      100
+#define NCLUSTERS           3
+#define MAXCPUS             16
 
 /*
  * Bring-up tracing: with Parameters\MonitorTrace = 1 steps are reported to the EL2 monitor (HVC #0x415A). Never set
@@ -62,7 +80,7 @@
  */
 extern void Woa64ThermalHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
 static BOOLEAN gTrace;
-static LONG gTraceLeft = 24;
+static LONG gTraceLeft = 90;
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
                                 Woa64ThermalHvcTrace(TAG4(t), (ULONG64)(a), (ULONG64)(b)); } while (0)
@@ -73,6 +91,7 @@ static LONG gTraceLeft = 24;
  * last values, failed reads, last failure (status << 32 | answer word 1), hot readings in a row.
  */
 static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
+static volatile ULONG64 gBoard[4] = { 0, 0, 0, 0x4452414f42343657ULL };     /* thermistors, skin mC, reads */
 
 typedef enum { Woa64ShutdownNoReboot, Woa64ShutdownReboot, Woa64ShutdownPowerOff } WOA64_SHUTDOWN_ACTION;
 typedef NTSTATUS (NTAPI *NT_SHUTDOWN_SYSTEM)(WOA64_SHUTDOWN_ACTION Action);
@@ -82,7 +101,12 @@ typedef struct _DEVICE_CONTEXT {
     WDFTIMER        Timer;
     ULONG           Seqnum;
     ULONG           HotInARow, Band;
-    BOOLEAN         Stopping;
+    ULONG           SkinInARow, SocInARow, SkinBand;
+    LONG            SocTherm;
+    WDFTIMER        DvfsTimer;
+    FAST_MUTEX      AcpmLock;          /* one ACPM request at a time in this driver (two timers) */
+    LONG            HottestC, SkinMc;  /* for the DVFS caps */
+    BOOLEAN         Stopping, NtcOk, NtcTried;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -93,6 +117,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE ThermReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY ThermD0Entry;
 EVT_WDF_DEVICE_D0_EXIT ThermD0Exit;
 EVT_WDF_TIMER ThermTick;
+EVT_WDF_TIMER DvfsTick;
 KSTART_ROUTINE ThermPowerOffThread;
 
 static ULONG SramRd(PDEVICE_CONTEXT Ctx, ULONG Off)
@@ -112,7 +137,7 @@ static BOOLEAN InSram(ULONG Offset, ULONG Size)
 }
 
 /* a request of four words into the channel's queue, the doorbell, the answer of the same sequence number polled for */
-static NTSTATUS AcpmXfer(PDEVICE_CONTEXT Ctx, ULONG Channel, ULONG Cmd[4])
+static NTSTATUS AcpmXferLocked(PDEVICE_CONTEXT Ctx, ULONG Channel, ULONG Cmd[4])
 {
     ULONG Head = ACPM_INITDATA, N, Ch, Qlen, Mlen, TxBase, RxBase, Front, Next, Rear, RFront, Mine, Waited, i;
 
@@ -177,6 +202,177 @@ static NTSTATUS AcpmXfer(PDEVICE_CONTEXT Ctx, ULONG Channel, ULONG Cmd[4])
     }
 }
 
+/* the thermal and DVFS timers share the sequence numbers: one request at a time */
+static NTSTATUS AcpmXfer(PDEVICE_CONTEXT Ctx, ULONG Channel, ULONG Cmd[4])
+{
+    NTSTATUS Status;
+
+    ExAcquireFastMutex(&Ctx->AcpmLock);
+    Status = AcpmXferLocked(Ctx, Channel, Cmd);
+    ExReleaseFastMutex(&Ctx->AcpmLock);
+    return Status;
+}
+
+/*
+ * ACPM's PMIC channel (2) is used by Woa64Touch (the touch chip's supplies) and Woa64Thermal (the board's
+ * thermistors): one request at a time on its queues, between the two drivers, by a named synchronization event in
+ * \KernelObjects (there from the kernel's start; \BaseNamedObjects comes later). Created by whichever driver gets
+ * there first; if it cannot be, requests go unlocked (traced once).
+ */
+static PKEVENT gPmicLock;
+static HANDLE gPmicLockHandle;
+static LONG gPmicTimeouts;
+
+static BOOLEAN PmicLock(VOID)
+{
+    LARGE_INTEGER Timeout;
+
+    if (gPmicLock == NULL) {
+        UNICODE_STRING Name;
+
+        RtlInitUnicodeString(&Name, L"\\KernelObjects\\Woa64AcpmPmic");
+        gPmicLock = IoCreateSynchronizationEvent(&Name, &gPmicLockHandle);
+        if (gPmicLock == NULL) {
+            return TRUE;                /* no lock: the request goes alone */
+        }
+    }
+    Timeout.QuadPart = -5000000;        /* 500 ms: the other driver's request takes at most 100 ms */
+    if (KeWaitForSingleObject(gPmicLock, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS) {
+        gPmicTimeouts++;    /* the other driver lost its unlock (it has no owner): go on; this request's unlock
+                               puts the lock back, instead of every later request failing */
+    }
+    return TRUE;
+}
+
+static VOID PmicUnlock(VOID)
+{
+    if (gPmicLock != NULL) {
+        KeSetEvent(gPmicLock, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+/*
+ * The board's thermistors: eight NTCs on the sub-PMIC S2MPG15's meter, read through ACPM's PMIC channel (bus 1, the
+ * meter's block 0x0a, LPF_DATA_NTCn at 0xd4 + 2n: 12 bits, the second byte's low 4 above the first), mapped by Google's
+ * table (s2mpg15_spmic_thermal.c). 0 modem, 1 quiet, 2 rffe, 3 usb_conn, 4 soc, 5 charger, 6 display, 7 gnss_tcxo.
+ */
+static const struct { LONG Raw, Mc; } gNtcMap[] = {
+    { 0xF8D, -26428 }, { 0xF6A, -21922 }, { 0xF29, -15958 }, { 0xEE4, -11060 }, { 0xE9D, -6890 }, { 0xE3F, -2264 },
+    { 0xDBF, 2961 }, { 0xD33, 7818 }, { 0xC97, 12525 }, { 0xBF5, 16945 }, { 0xB3A, 21623 }, { 0xA42, 27431 },
+    { 0x7F1, 40631 }, { 0x734, 44960 }, { 0x66B, 49757 }, { 0x5A3, 54854 }, { 0x4EE, 59898 }, { 0x446, 65076 },
+    { 0x43A, 65779 }, { 0x430, 65856 }, { 0x3C3, 69654 }, { 0x3BD, 69873 }, { 0x33B, 74910 }, { 0x2BB, 80691 },
+    { 0x259, 85844 }, { 0x206, 90915 }, { 0x1CE, 94873 }, { 0x191, 99720 }, { 0x160, 104216 }, { 0x12E, 109531 },
+    { 0xF9, 116445 }, { 0xD7, 121600 }, { 0x9F, 131839 },
+};
+#define NMAP (sizeof(gNtcMap) / sizeof(gNtcMap[0]))
+
+/* one meter register of the sub-PMIC, read (Write FALSE) or written */
+static BOOLEAN MeterAccess(PDEVICE_CONTEXT Ctx, BOOLEAN Write, ULONG Reg, UCHAR *Value)
+{
+    ULONG Cmd[4];
+    NTSTATUS Status;
+
+    Cmd[0] = (SUBPMIC_BUS << 12) | (METER_TYPE << 8) | (Reg & 0xff);
+    Cmd[1] = (Write ? 1u : 0u) | ((ULONG)*Value << 8) | (0xffu << 16);
+    Cmd[2] = 0;
+    Cmd[3] = 0;
+    if (!PmicLock()) {
+        return FALSE;
+    }
+    Status = AcpmXfer(Ctx, PMIC_CHANNEL, Cmd);
+    PmicUnlock();
+    if (!NT_SUCCESS(Status) || (Cmd[1] >> 24) != 0) {
+        gDiag[6] = ((ULONG64)(ULONG)Status << 32) | Cmd[1];
+        return FALSE;
+    }
+    if (!Write) {
+        *Value = (UCHAR)(Cmd[1] >> 8);
+    }
+    return TRUE;
+}
+
+static LONG NtcToMc(LONG Raw)
+{
+    ULONG i;
+
+    if (Raw >= gNtcMap[0].Raw) {
+        return gNtcMap[0].Mc;
+    }
+    for (i = 1; i < NMAP; i++) {
+        if (Raw >= gNtcMap[i].Raw) {
+            return gNtcMap[i].Mc + (gNtcMap[i - 1].Mc - gNtcMap[i].Mc) * (Raw - gNtcMap[i].Raw) /
+                   (gNtcMap[i - 1].Raw - gNtcMap[i].Raw);
+        }
+    }
+    return gNtcMap[NMAP - 1].Mc;
+}
+
+/* the meter's NTC channels on, as Google's driver does it (CTRL3 0, CTRL5 0x4f, CTRL3 0xff); FALSE: no answer */
+static BOOLEAN NtcStart(PDEVICE_CONTEXT Ctx)
+{
+    UCHAR V = 0, Zero = 0, Ctrl5 = 0x4f, All = 0xff;
+    LARGE_INTEGER D;
+
+    if (!MeterAccess(Ctx, FALSE, METER_CTRL3, &V)) {
+        return FALSE;
+    }
+    if (V != 0xff) {
+        D.QuadPart = -10000;
+        if (!MeterAccess(Ctx, TRUE, METER_CTRL3, &Zero)) {
+            return FALSE;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &D);
+        if (!MeterAccess(Ctx, TRUE, METER_CTRL5, &Ctrl5)) {
+            return FALSE;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &D);
+        if (!MeterAccess(Ctx, TRUE, METER_CTRL3, &All)) {
+            return FALSE;
+        }
+    }
+    TRACE("TNTC", V, 0);
+    return TRUE;
+}
+
+/*
+ * Every thermistor, then Android's VIRTUAL-SKIN (the phone's thermal_info_config.json; millidegrees, weights in
+ * thousandths): the largest of 0.05 quiet + 0.7 soc + 0.25 gnss_tcxo - 220, 0.626 modem + 0.203 rffe + 0.052 soc, and
+ * 0.15 quiet + 0.55 rffe + 0.15 usb_conn + 0.15 charger - 1000. FALSE until every channel gave a plausible value.
+ */
+static BOOLEAN LookBoard(PDEVICE_CONTEXT Ctx, PLONG Skin)
+{
+    LONG Mc[NNTC], S1, S2, S3;
+    ULONG64 Packed = 0;
+    ULONG i;
+
+    for (i = 0; i < NNTC; i++) {
+        UCHAR Lo = 0, Hi = 0;
+        LONG Raw;
+
+        if (!MeterAccess(Ctx, FALSE, METER_NTC0 + 2 * i, &Lo) || !MeterAccess(Ctx, FALSE, METER_NTC0 + 2 * i + 1, &Hi)) {
+            return FALSE;
+        }
+        Raw = Lo | ((Hi & 0x0f) << 8);
+        if (Raw == 0) {
+            return FALSE;               /* not converted yet */
+        }
+        Mc[i] = NtcToMc(Raw);
+        if (Mc[i] < -20000 || Mc[i] > 125000) {
+            return FALSE;               /* an open or shorted thermistor: not a temperature */
+        }
+        Packed |= (ULONG64)(UCHAR)(Mc[i] / 1000) << (8 * i);
+    }
+    S1 = (50 * Mc[1] + 700 * Mc[4] + 250 * Mc[7]) / 1000 - 220;
+    S2 = (626 * Mc[0] + 203 * Mc[2] + 52 * Mc[4]) / 1000;
+    S3 = (150 * Mc[1] + 550 * Mc[2] + 150 * Mc[3] + 150 * Mc[5]) / 1000 - 1000;
+    *Skin = max(S1, max(S2, S3));
+    Ctx->SocTherm = Mc[4];
+    gBoard[0] = Packed;
+    gBoard[1] = (ULONG64)(ULONG)*Skin;
+    gBoard[2]++;
+    return TRUE;
+}
+
 /* one sensor in whole degrees, or FALSE */
 static BOOLEAN ReadSensor(PDEVICE_CONTEXT Ctx, ULONG Id, PLONG Celsius)
 {
@@ -237,6 +433,7 @@ VOID ThermTick(WDFTIMER Timer)
             gDiag[3] = (ULONG64)Hottest;
         }
         gDiag[4] = Packed;
+        Ctx->HottestC = Hottest;
         if (gDiag[1] == 1) {
             TRACE("TFST", Packed, Hottest);                         /* the first reading */
         }
@@ -259,8 +456,546 @@ VOID ThermTick(WDFTIMER Timer)
             }
         }
     }
+    if (!Ctx->NtcTried) {
+        Ctx->NtcTried = TRUE;
+        Ctx->NtcOk = NtcStart(Ctx);
+        if (!Ctx->NtcOk) {
+            TRACE("TNTX", gDiag[6], 0);
+        }
+    } else if (Ctx->NtcOk && !Ctx->Stopping) {
+        LONG Skin;
+
+        if (LookBoard(Ctx, &Skin)) {
+            Ctx->SkinMc = Skin;
+            if (gBoard[2] == 1) {
+                TRACE("TBRD", gBoard[0], Skin);
+            }
+            if (Skin >= 40000 && (ULONG)(Skin / 5000) > Ctx->SkinBand) {
+                Ctx->SkinBand = (ULONG)(Skin / 5000);
+                TRACE("TSKN", Skin, gBoard[0]);
+            }
+            Ctx->SkinInARow = Skin >= SKIN_STOP_MC ? Ctx->SkinInARow + 1 : 0;
+            Ctx->SocInARow = Ctx->SocTherm >= SOC_THERM_STOP_MC ? Ctx->SocInARow + 1 : 0;
+            if (Ctx->SkinInARow >= STOP_READS || Ctx->SocInARow >= STOP_READS) {
+                HANDLE Thread;
+                OBJECT_ATTRIBUTES Oa;
+
+                Ctx->Stopping = TRUE;
+                TRACE("TSTB", ((ULONG64)(ULONG)Skin << 32) | (ULONG)Ctx->SocTherm, gBoard[0]);
+                InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+                if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, ThermPowerOffThread,
+                                                    NULL))) {
+                    ZwClose(Thread);
+                }
+            }
+        }
+    }
     if (!Ctx->Stopping) {
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
+    }
+}
+
+/*
+ * CPU clocks (DVFS), a port of AkIOS' hakios.akita_dvfs.c (its cluster governor and hot caps; Android's skin PID
+ * controllers are reduced to three skin levels). ACPM channel 0 (Android's cal_if): word 0 the domain (2 LITTLE cpus
+ * 0-3, 3 MID 4-7, 4 BIG 8), word 1 kHz, word 2 0 = set / 1 = read; the answer has the clock in word 1. Nobody else on
+ * Windows uses channel 0. Every 100 ms: each processor's busy share over the last 500 ms (SystemProcessorPerformance-
+ * Information), the busiest of a cluster's taken, and the lowest step at or above 1.25 times that share of the
+ * cluster's top -- upwards at once, downwards after three looks in a row that want less. Caps: SoC hottest >= 75 C or
+ * skin >= 41 C: BIG no higher than its middle step; >= 85 C / skin 44: every cluster; >= 92 C / skin 48: every
+ * cluster at its lowest; lifted 5 C (SoC) / 2 C (skin) lower. Processors are matched to clusters by their MPIDR
+ * (Aff1 = core 0-8), not by Windows' numbering. Traces: TCPU (core of each processor, a nibble each; count), TDVS
+ * (clocks as the bootloader left them), TDVF (every 20 s: MHz L<<32|M<<16|B; changes<<32|level<<24|busiest shares),
+ * TDVX (given up: reads or sets failing).
+ */
+#define WOA64_SYSREG(op0, op1, crn, crm, op2) \
+    ((((op0) & 1) << 14) | (((op1) & 7) << 11) | (((crn) & 15) << 7) | (((crm) & 15) << 3) | ((op2) & 7))
+#define WOA64_MPIDR_EL1 WOA64_SYSREG(3, 0, 0, 0, 5)
+
+typedef struct _WOA64_PROC_PERF {
+    LARGE_INTEGER IdleTime, KernelTime, UserTime, DpcTime, InterruptTime;
+    ULONG InterruptCount;
+} WOA64_PROC_PERF;
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG Class, PVOID Info, ULONG Length, PULONG ReturnLength);
+#define WOA64_PROC_PERF_CLASS 8
+
+typedef struct _CLUSTER {
+    ULONG Domain;
+    const USHORT *Steps;            /* MHz, lowest first: Android's CL0/CL1/CL2 DVFS states */
+    ULONG NSteps, Now, LowerWanted;
+    LONG Share;
+} CLUSTER;
+
+static const USHORT gLittleSteps[] = { 324, 610, 820, 955, 1098, 1197, 1328, 1425, 1548, 1704 };
+static const USHORT gMidSteps[] = { 402, 578, 697, 712, 910, 1065, 1221, 1328, 1418, 1572, 1836, 1945, 2130, 2245,
+                                    2367 };
+static const USHORT gBigSteps[] = { 500, 880, 1164, 1298, 1557, 1745, 1885, 2049, 2147, 2294, 2363, 2556, 2687,
+                                    2850, 2914 };
+#define NSTEPS(a) (sizeof(a) / sizeof((a)[0]))
+static CLUSTER gClusters[NCLUSTERS] = {
+    { 2, gLittleSteps, NSTEPS(gLittleSteps), 0, 0, 0 },
+    { 3, gMidSteps, NSTEPS(gMidSteps), 0, 0, 0 },
+    { 4, gBigSteps, NSTEPS(gBigSteps), 0, 0, 0 },
+};
+static UCHAR gCpuCluster[MAXCPUS];
+static ULONG gNCpus, gLooks, gFailsInARow, gChanges, gDvfsTraces;
+/* the last LOAD_WINDOW looks: each processor's busy time and the clock, 100 ns units */
+#define LOAD_WINDOW 5
+static LONG64 gBusyRing[LOAD_WINDOW][MAXCPUS];
+static ULONG64 gWallRing[LOAD_WINDOW];
+static ULONG gRingAt, gRingFill;
+static LONG gHotLevel, gSkinLevel;
+static BOOLEAN gDvfsStarted, gDvfsOff;
+static WOA64_PROC_PERF gPerf[MAXCPUS];
+static ULONG64 gRawA, gRawB;     /* bring-up: cpu 0 and 8 raw deltas (TDVR) */
+/* MHz packed (as TDVF), changes, failures, last level, looks, magic */
+static volatile ULONG64 gDvfs[6] = { 0, 0, 0, 0, 0, 0x3153465644343657ULL };
+
+static BOOLEAN DvfsSet(PDEVICE_CONTEXT Ctx, CLUSTER *C, ULONG Mhz)
+{
+    ULONG Cmd[4] = { 0, 0, 0, 0 };
+
+    Cmd[0] = C->Domain;
+    Cmd[1] = Mhz * 1000;
+
+    return NT_SUCCESS(AcpmXfer(Ctx, DVFS_CHANNEL, Cmd));
+}
+
+static ULONG DvfsGet(PDEVICE_CONTEXT Ctx, CLUSTER *C)
+{
+    ULONG Cmd[4] = { 0, 0, 1, 0 };
+
+    Cmd[0] = C->Domain;
+
+    return NT_SUCCESS(AcpmXfer(Ctx, DVFS_CHANNEL, Cmd)) ? Cmd[1] / 1000 : 0;
+}
+
+/* the level for a temperature: the highest threshold reached, kept while within Hyst of the one it is at */
+static LONG DvfsLevel(LONG T, LONG Now, const LONG *Up, LONG Hyst)
+{
+    LONG L = 0, i;
+
+    for (i = 0; i < 3; i++) {
+        if (T >= Up[i]) {
+            L = i + 1;
+        }
+    }
+    while (L < Now && T >= Up[L] - Hyst) {
+        L++;
+    }
+    return L;
+}
+
+static ULONG64 DvfsPacked(VOID)
+{
+    return ((ULONG64)gClusters[0].Steps[gClusters[0].Now] << 32) |
+           ((ULONG64)gClusters[1].Steps[gClusters[1].Now] << 16) | gClusters[2].Steps[gClusters[2].Now];
+}
+
+/*
+ * each processor's busy share over the last LOAD_WINDOW looks (500 ms), percent (-1: not known yet); the busiest per
+ * cluster. Busy = kernel + user - idle time; against the clock (KeQueryInterruptTime), not against the processor's own
+ * total: Windows books these times in whole clock ticks (15.6 ms) and a sleeping processor's idle time in one piece
+ * when it wakes, so over one 100 ms look a core read 0 % idle and the next 230 % (r61), and the busiest of four such
+ * readings was nearly always 100 %.
+ */
+static BOOLEAN DvfsLoad(LONG Share[NCLUSTERS])
+{
+    ULONG i, Len = 0, Old = gRingAt;
+    ULONG64 Wall = KeQueryInterruptTime(), DW = Wall - gWallRing[gRingAt];
+
+    for (i = 0; i < NCLUSTERS; i++) {
+        Share[i] = -1;
+    }
+    if (!NT_SUCCESS(ZwQuerySystemInformation(WOA64_PROC_PERF_CLASS, gPerf, gNCpus * sizeof(gPerf[0]), &Len))) {
+        return FALSE;
+    }
+    for (i = 0; i < gNCpus && (i + 1) * sizeof(gPerf[0]) <= Len; i++) {
+        LONG64 Busy = gPerf[i].KernelTime.QuadPart + gPerf[i].UserTime.QuadPart - gPerf[i].IdleTime.QuadPart;
+        LONG64 DB = Busy - gBusyRing[Old][i];
+        LONG S;
+
+        gBusyRing[Old][i] = Busy;
+        if (i == 0) {
+            gRawA = ((ULONG64)(ULONG)DB << 32) | (ULONG)DW;
+        } else if (i == 8) {
+            gRawB = ((ULONG64)(ULONG)DB << 32) | (ULONG)gPerf[8].IdleTime.QuadPart;
+        }
+        if (gRingFill < LOAD_WINDOW || DW == 0) {
+            continue;
+        }
+        S = DB <= 0 ? 0 : (ULONG64)DB >= DW ? 100 : (LONG)(100 * (ULONG64)DB / DW);
+        if (S > Share[gCpuCluster[i]]) {
+            Share[gCpuCluster[i]] = S;
+        }
+    }
+    gWallRing[Old] = Wall;
+    gRingAt = (gRingAt + 1) % LOAD_WINDOW;
+    if (gRingFill < LOAD_WINDOW) {
+        gRingFill++;
+    }
+    return TRUE;
+}
+
+static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, LONG Level)
+{
+    ULONG Want = 0, Cap = C->NSteps - 1, Target;
+
+    if (Share < 0) {
+        return;
+    }
+    C->Share = Share;
+    Target = (ULONG)C->Steps[C->NSteps - 1] * (ULONG)Share * 125 / 10000;
+    while (Want < C->NSteps - 1 && C->Steps[Want] < Target) {
+        Want++;
+    }
+    if (Level >= 3) {
+        Cap = 0;
+    } else if (Level == 2 || (Level == 1 && C->Domain == 4)) {
+        Cap = (C->NSteps - 1) / 2;
+    }
+    Want = Want > Cap ? Cap : Want;
+    if (Want < C->Now && ++C->LowerWanted < 3 && C->Now <= Cap) {
+        return;                     /* down only after three looks in a row (unless a cap demands it) */
+    }
+    C->LowerWanted = 0;
+    if (Want == C->Now) {
+        return;
+    }
+    if (DvfsSet(Ctx, C, C->Steps[Want])) {
+        C->Now = Want;
+        gChanges++;
+        gFailsInARow = 0;
+    } else {
+        gDvfs[2]++;
+        if (++gFailsInARow >= 10) {
+            gDvfsOff = TRUE;
+            TRACE("TDVX", 2, gDvfs[2]);
+        }
+    }
+}
+
+/* the first look: processors matched to clusters, the clocks as the bootloader left them, the first counts */
+static VOID DvfsStart(PDEVICE_CONTEXT Ctx)
+{
+    ULONG i, N = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), Read = 0;
+    ULONG64 Cores = 0;
+    LONG Share[NCLUSTERS];
+
+    gDvfsStarted = TRUE;
+    gNCpus = N > MAXCPUS ? MAXCPUS : N;
+    for (i = 0; i < gNCpus; i++) {
+        KAFFINITY Old = KeSetSystemAffinityThreadEx((KAFFINITY)1 << i);
+        ULONG Core = (ULONG)((ULONG64)_ReadStatusReg(WOA64_MPIDR_EL1) >> 8) & 0xff;
+
+        KeRevertToUserAffinityThreadEx(Old);
+        gCpuCluster[i] = (UCHAR)(Core < 4 ? 0 : Core < 8 ? 1 : 2);
+        Cores |= (ULONG64)(Core & 0xf) << (4 * i);
+    }
+    TRACE("TCPU", Cores, gNCpus);
+    for (i = 0; i < NCLUSTERS; i++) {
+        CLUSTER *C = &gClusters[i];
+        ULONG Was = DvfsGet(Ctx, C);
+
+        if (Was != 0) {
+            Read++;
+        }
+        for (C->Now = 0; C->Now < C->NSteps - 1 && C->Steps[C->Now] < Was; C->Now++) {
+        }
+    }
+    TRACE("TDVS", DvfsPacked(), Read);
+    if (Read != NCLUSTERS) {
+        gDvfsOff = TRUE;            /* the firmware does not answer as expected: the clocks left alone */
+        TRACE("TDVX", 1, Read);
+        return;
+    }
+    gDvfs[0] = DvfsPacked();
+    (VOID)DvfsLoad(Share);          /* the first counts */
+}
+
+/*
+ * Bring-up: who keeps the processors busy. Two snapshots of SystemProcessInformation (looks 1200 and 1500, 30 s
+ * apart); the three processes and the three threads with the most CPU time in between are traced: TTOP (image name's
+ * first 8 characters, pid << 32 | ms), TTHR (start address, process id << 48 | thread id << 24 | ms).
+ */
+#define TOP_MAXT 2048
+typedef struct { ULONG64 Key; LONG64 Time; } TOP_ENTRY;
+static TOP_ENTRY *gTopProc, *gTopThr;
+static ULONG gTopNProc, gTopNThr;
+static ULONG64 gWhoKey[3];
+
+static VOID DvfsTopScan(BOOLEAN Second)
+{
+    ULONG Len = 0, Size = 1024 * 1024, Off = 0;
+    UCHAR *Buf;
+    ULONG64 BestP[3] = { 0 }, BestPKey[3] = { 0 }, BestT[3] = { 0 }, BestTKey[3] = { 0 }, BestTAddr[3] = { 0 };
+    ULONG64 BestPName[3] = { 0 };
+    ULONG NP = 0, NT = 0, i, k;
+
+    if (gTopProc == NULL) {
+        gTopProc = (TOP_ENTRY *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(TOP_ENTRY) * 512, 'pT4W');
+        gTopThr = (TOP_ENTRY *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(TOP_ENTRY) * TOP_MAXT, 'tT4W');
+        if (gTopProc == NULL || gTopThr == NULL) {
+            return;
+        }
+    }
+    Buf = (UCHAR *)ExAllocatePoolWithTag(PagedPool, Size, 'bT4W');
+    if (Buf == NULL) {
+        return;
+    }
+    if (!NT_SUCCESS(ZwQuerySystemInformation(5, Buf, Size, &Len))) {
+        ExFreePoolWithTag(Buf, 'bT4W');
+        TRACE("TTOX", Len, 0);
+        return;
+    }
+    for (;;) {
+        UCHAR *P = Buf + Off;
+        ULONG Next = *(ULONG *)P, Threads = *(ULONG *)(P + 4);
+        LONG64 PTime = *(LONG64 *)(P + 0x28) + *(LONG64 *)(P + 0x30);
+        ULONG64 Pid = *(ULONG64 *)(P + 0x50), Name = 0, Delta = 0;
+        USHORT NLen = *(USHORT *)(P + 0x38);
+        WCHAR *NBuf = *(WCHAR **)(P + 0x40);
+
+        for (i = 0; i < 8 && i < NLen / 2u && NBuf != NULL; i++) {
+            Name |= (ULONG64)(UCHAR)NBuf[i] << (8 * i);
+        }
+        if (Pid == 0) {
+            Name = 0x656c6449;          /* "Idle" */
+        }
+        if (!Second) {
+            if (NP < 512) {
+                gTopProc[NP].Key = Pid;
+                gTopProc[NP++].Time = PTime;
+            }
+        } else if (Pid != 0) {
+            for (k = 0; k < gTopNProc; k++) {
+                if (gTopProc[k].Key == Pid) {
+                    Delta = (ULONG64)(PTime - gTopProc[k].Time);
+                    break;
+                }
+            }
+            for (k = 0; k < 3; k++) {
+                if (Delta > BestP[k]) {
+                    ULONG m;
+                    for (m = 2; m > k; m--) {
+                        BestP[m] = BestP[m - 1]; BestPKey[m] = BestPKey[m - 1]; BestPName[m] = BestPName[m - 1];
+                    }
+                    BestP[k] = Delta; BestPKey[k] = Pid; BestPName[k] = Name;
+                    break;
+                }
+            }
+        }
+        for (i = 0; i < Threads && (ULONG64)(P - Buf) + 0x100 + 0x50 * (i + 1) <= Len; i++) {
+            UCHAR *T = P + 0x100 + 0x50 * i;
+            LONG64 TTime = *(LONG64 *)T + *(LONG64 *)(T + 8);
+            ULONG64 Tid = *(ULONG64 *)(T + 0x30), Key = (Pid << 32) | (Tid & 0xffffffff), TD = 0;
+
+            if (!Second) {
+                if (NT < TOP_MAXT) {
+                    gTopThr[NT].Key = Key;
+                    gTopThr[NT++].Time = TTime;
+                }
+                continue;
+            }
+            if (Pid == 0) {
+                continue;
+            }
+            for (k = 0; k < gTopNThr; k++) {
+                if (gTopThr[k].Key == Key) {
+                    TD = (ULONG64)(TTime - gTopThr[k].Time);
+                    break;
+                }
+            }
+            for (k = 0; k < 3; k++) {
+                if (TD > BestT[k]) {
+                    ULONG m;
+                    for (m = 2; m > k; m--) {
+                        BestT[m] = BestT[m - 1]; BestTKey[m] = BestTKey[m - 1]; BestTAddr[m] = BestTAddr[m - 1];
+                    }
+                    BestT[k] = TD; BestTKey[k] = Key; BestTAddr[k] = *(ULONG64 *)(T + 0x20);
+                    break;
+                }
+            }
+        }
+        if (Next == 0 || Off + Next >= Len) {
+            break;
+        }
+        Off += Next;
+    }
+    ExFreePoolWithTag(Buf, 'bT4W');
+    if (!Second) {
+        gTopNProc = NP;
+        gTopNThr = NT;
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        TRACE("TTOP", BestPName[k], (BestPKey[k] << 32) | (BestP[k] / 10000));
+    }
+    for (k = 0; k < 3; k++) {
+        gWhoKey[k] = BestTKey[k];
+    }
+    for (k = 0; k < 3; k++) {
+        TRACE("TTHR", BestTAddr[k], ((BestTKey[k] >> 32) << 48) | ((BestTKey[k] & 0xffffff) << 24) | (BestT[k] / 10000));
+    }
+}
+
+/*
+ * Bring-up: where the busiest threads run. For each of the three threads TTHR named: its user-mode context
+ * (PsGetContextThread), then the pc, lr and up to four frame-chain return addresses resolved against the process'
+ * loaded modules (PEB loader list, attached to the process): TWHO (module name's first 8 characters, thread id << 32 |
+ * offset in the module; an address in no module: name 0, the address).
+ */
+NTKERNELAPI NTSTATUS PsGetContextThread(PETHREAD Thread, PCONTEXT Context, KPROCESSOR_MODE Mode);
+NTKERNELAPI PVOID PsGetProcessPeb(PEPROCESS Process);
+NTKERNELAPI PEPROCESS IoThreadToProcess(PETHREAD Thread);
+NTKERNELAPI NTSTATUS PsLookupThreadByThreadId(HANDLE ThreadId, PETHREAD *Thread);
+typedef struct { ULONG64 Opaque[8]; } WOA64_APC_STATE;     /* KAPC_STATE (0x30 bytes; ntifs.h) */
+NTKERNELAPI VOID KeStackAttachProcess(PEPROCESS Process, WOA64_APC_STATE *ApcState);
+NTKERNELAPI VOID KeUnstackDetachProcess(WOA64_APC_STATE *ApcState);
+
+static VOID DvfsWhoAddr(ULONG64 Peb, ULONG64 Addr, ULONG64 Tid)
+{
+    ULONG64 Name = 0, Off = Addr;
+
+    __try {
+        ULONG64 Ldr, Head, E;
+        ULONG n = 0;
+
+        ProbeForRead((PVOID)(Peb + 0x18), 8, 1);
+        Ldr = *(ULONG64 *)(Peb + 0x18);
+        ProbeForRead((PVOID)(Ldr + 0x10), 16, 1);
+        Head = Ldr + 0x10;
+        for (E = *(ULONG64 *)Head; E != Head && n < 400; E = *(ULONG64 *)E, n++) {
+            ULONG64 Base, Size;
+
+            ProbeForRead((PVOID)E, 0x68, 1);
+            Base = *(ULONG64 *)(E + 0x30);
+            Size = *(ULONG *)(E + 0x40);
+            if (Addr >= Base && Addr < Base + Size) {
+                USHORT Len = *(USHORT *)(E + 0x58);
+                WCHAR *Buf = *(WCHAR **)(E + 0x60);
+                ULONG i;
+
+                ProbeForRead(Buf, 16, 1);
+                for (i = 0; i < 8 && i < Len / 2u; i++) {
+                    Name |= (ULONG64)(UCHAR)Buf[i] << (8 * i);
+                }
+                Off = Addr - Base;
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Name = 0x3f3f3f;
+    }
+    TRACE("TWHO", Name, (Tid << 32) | (Off & 0xffffffff));
+}
+
+static VOID DvfsWho(VOID)
+{
+    ULONG k, f;
+
+    for (k = 0; k < 3; k++) {
+        PETHREAD Thread;
+        PEPROCESS Process;
+        CONTEXT *C;
+        WOA64_APC_STATE Apc;
+        ULONG64 Peb, Fp, Tid = gWhoKey[k] & 0xffffffff;
+
+        if (gWhoKey[k] == 0 || !NT_SUCCESS(PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)Tid, &Thread))) {
+            continue;
+        }
+        C = (CONTEXT *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(CONTEXT), 'cT4W');
+        if (C != NULL) {
+            RtlZeroMemory(C, sizeof(*C));
+            C->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            NTSTATUS St = PsGetContextThread(Thread, C, KernelMode);
+
+            if (NT_SUCCESS(St)) {
+                Process = IoThreadToProcess(Thread);
+                Peb = (ULONG64)PsGetProcessPeb(Process);
+                KeStackAttachProcess(Process, &Apc);
+                DvfsWhoAddr(Peb, C->Pc, Tid);
+                DvfsWhoAddr(Peb, C->Lr, Tid);
+                Fp = C->Fp;
+                for (f = 0; f < 4 && Fp != 0 && (Fp & 7) == 0; f++) {
+                    ULONG64 Ret = 0, Next = 0;
+
+                    __try {
+                        ProbeForRead((PVOID)Fp, 16, 8);
+                        Next = *(ULONG64 *)Fp;
+                        Ret = *(ULONG64 *)(Fp + 8);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        break;
+                    }
+                    DvfsWhoAddr(Peb, Ret, Tid);
+                    if (Next <= Fp) {
+                        break;
+                    }
+                    Fp = Next;
+                }
+                KeUnstackDetachProcess(&Apc);
+            } else {
+                TRACE("TWHX", Tid, (ULONG)St);
+            }
+            ExFreePoolWithTag(C, 'cT4W');
+        }
+        ObDereferenceObject(Thread);
+    }
+}
+
+static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
+{
+    static const LONG HotUp[3] = { 75, 85, 92 }, SkinUp[3] = { 41, 44, 48 };
+    LONG Share[NCLUSTERS], Level;
+    ULONG i;
+
+    gHotLevel = DvfsLevel(Ctx->HottestC, gHotLevel, HotUp, 5);
+    gSkinLevel = Ctx->SkinMc > 0 ? DvfsLevel(Ctx->SkinMc / 1000, gSkinLevel, SkinUp, 2) : 0;
+    Level = gHotLevel > gSkinLevel ? gHotLevel : gSkinLevel;
+    if (!DvfsLoad(Share)) {
+        gDvfs[2]++;
+        if (++gFailsInARow >= 10) {
+            gDvfsOff = TRUE;
+            TRACE("TDVX", 3, gDvfs[2]);
+        }
+        return;
+    }
+    for (i = 0; i < NCLUSTERS && !gDvfsOff; i++) {
+        DvfsGovern(Ctx, &gClusters[i], Share[i], Level);
+    }
+    gLooks++;
+    gDvfs[0] = DvfsPacked();
+    gDvfs[1] = gChanges;
+    gDvfs[3] = (ULONG64)Level;
+    gDvfs[4] = gLooks;
+    if (gLooks == 1200 || gLooks == 1500) {
+        DvfsTopScan(gLooks == 1500);
+    }
+    if (gLooks == 1501) {
+        DvfsWho();
+    }
+    if (gLooks == 50 || gLooks == 1500) {
+        TRACE("TDVR", gRawA, gRawB);   /* cpu 0 busy<<32 | clock, cpu 8 busy<<32 | idle total; 100 ns, 500 ms */
+    }
+    if ((gLooks == 10 || gLooks % 200 == 0) && gDvfsTraces < 13) {
+        gDvfsTraces++;
+        TRACE("TDVF", gDvfs[0], ((ULONG64)gChanges << 32) | ((ULONG64)(UCHAR)Level << 24) |
+              ((ULONG64)(UCHAR)gClusters[0].Share << 16) | ((ULONG64)(UCHAR)gClusters[1].Share << 8) |
+              (UCHAR)gClusters[2].Share);
+    }
+}
+
+VOID DvfsTick(WDFTIMER Timer)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfTimerGetParentObject(Timer));
+
+    if (!gDvfsStarted) {
+        DvfsStart(Ctx);
+    } else if (!gDvfsOff) {
+        DvfsLook(Ctx);
+    }
+    if (!gDvfsOff && !Ctx->Stopping) {
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(DVFS_PERIOD_MS));
     }
 }
 
@@ -303,12 +1038,14 @@ NTSTATUS ThermD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
     UNREFERENCED_PARAMETER(Previous);
     WdfTimerStart(GetContext(Device)->Timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
+    WdfTimerStart(GetContext(Device)->DvfsTimer, WDF_REL_TIMEOUT_IN_MS(POLL_MS + 500));
     return STATUS_SUCCESS;
 }
 
 NTSTATUS ThermD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     UNREFERENCED_PARAMETER(Target);
+    WdfTimerStop(GetContext(Device)->DvfsTimer, TRUE);
     WdfTimerStop(GetContext(Device)->Timer, TRUE);
     return STATUS_SUCCESS;
 }
@@ -336,6 +1073,7 @@ NTSTATUS ThermDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         return Status;
     }
     Ctx = GetContext(Device);
+    ExInitializeFastMutex(&Ctx->AcpmLock);
 
     /* one-shot, re-armed by each tick; passive level (ACPM's polling stalls for up to 100 ms) */
     WDF_TIMER_CONFIG_INIT(&TimerConfig, ThermTick);
@@ -344,6 +1082,11 @@ NTSTATUS ThermDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Attributes.ParentObject = Device;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfTimerCreate(&TimerConfig, &Attributes, &Ctx->Timer);
+    if (NT_SUCCESS(Status)) {
+        WDF_TIMER_CONFIG_INIT(&TimerConfig, DvfsTick);
+        TimerConfig.TolerableDelay = 20;
+        Status = WdfTimerCreate(&TimerConfig, &Attributes, &Ctx->DvfsTimer);
+    }
     TRACE("TADD", Status, 0);
     return Status;
 }
