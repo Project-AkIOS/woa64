@@ -25,12 +25,23 @@
  *     stops (three readings in a row, as AkIOS): the skin at or above 55 C (Android shuts down at its severity 6, 55 C),
  *     soc_therm at or above 58 C (its critical trip in the device tree). The first board reading and each new skin
  *     band (5 C from 40) are traced: TBRD (thermistors in whole degrees, one byte each), TSKN.
- *   - the CPU clocks: a governor on ACPM channel 0 (DVFS, see below), capped when the SoC or the skin is hot.
+ *   - the CPU clocks: a governor on ACPM channel 0 (DVFS, see below), capped when the SoC is hot and by Android's skin
+ *     controllers (Woa64ThermalCtl.h: the phone's thermal HAL policy on VIRTUAL-SKIN, from 37 C of skin).
+ *   - the charge current: Android's CHARGE controller on VIRTUAL-SKIN-CHARGE (the larger of 0.209 modem + 0.368 rffe +
+ *     0.261 soc + 0.146 charger + 300 and 0.606 quiet + 0.429 rffe + 10, millidegrees): its limit (less current from
+ *     34 C, charging stopped from 47 C) goes to Woa64Battery every 2 s on the callback object \Callback\Woa64Charge,
+ *     which applies the stricter of it and the battery's own (JEITA) limits. No message for 30 s: Woa64Battery goes on
+ *     with its own limits alone.
+ *   - at a stop: charging off and every cluster at its lowest clock at once, then the orderly power-off; should that not
+ *     have finished 60 s later, PSCI SYSTEM_OFF (the EL2 monitor drops PS_HOLD).
+ *   - Parameters\TestShiftC (testing only, 0-30): added to the skin and the charge skin, to see the controllers and the
+ *     stops work on a cool phone. Not set in production.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include "Woa64ThermalCtl.h"
 
 #define ACPM_MBOX_PHYS      0x15110000ULL
 #define ACPM_MBOX_SIZE      0x1000
@@ -72,6 +83,12 @@
 #define DVFS_PERIOD_MS      100
 #define NCLUSTERS           3
 #define MAXCPUS             16
+#define POWEROFF_FALLBACK_S 60
+#define WOA64_CHARGE_MSG    0x47524843UL    /* "CHRG": Argument2 = limit mA (bits 0-15; 0xffff off) | charge skin mC << 32 */
+#define WOA64_STOP_MSG      0x504f5453UL    /* "STOP": from Woa64Battery (its battery at 68 C); Argument2 its temperature */
+#define RTC_TYPE            2               /* the main PMIC's RTC block (bus 0) */
+#define RTC_SMPL            0x02            /* bit 0 SMPL_EN */
+#define RTC_WTSR            0x03            /* bit 0 WTSR_EN, bit 4 COLDRST_EN */
 
 /*
  * Bring-up tracing: with Parameters\MonitorTrace = 1 steps are reported to the EL2 monitor (HVC #0x415A). Never set
@@ -79,8 +96,10 @@
  * monitor's per-boot trace budget.
  */
 extern void Woa64ThermalHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
+extern void Woa64ThermalSystemOff(void);     /* PSCI SYSTEM_OFF (smc); the monitor drops PS_HOLD. Never returns. */
 static BOOLEAN gTrace;
-static LONG gTraceLeft = 90;
+static LONG gTraceLeft = 110;
+static LONG gTestShiftMc;                    /* Parameters\TestShiftC, millidegrees (testing only) */
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
                                 Woa64ThermalHvcTrace(TAG4(t), (ULONG64)(a), (ULONG64)(b)); } while (0)
@@ -88,10 +107,12 @@ static LONG gTraceLeft = 90;
 /*
  * Diagnostics block, always kept: the monitor finds it in the loaded image by its magic "W64DIAG1" and prints it at its
  * planned reset. Words: reads, hottest now (degrees), hottest since boot, BIG..LITTLE (bytes 0-2) | G3D..AUR (3-6)
- * last values, failed reads, last failure (status << 32 | answer word 1), hot readings in a row.
+ * last values, failed reads, last failure (status << 32 | answer word 1), controllers: hot readings in a row (bits
+ * 0-7), skin severity (8-11), charge skin severity (12-15), states LITTLE / MID / BIG / GPU / fcc (a byte each from
+ * bit 16), stop decided (bit 56), charge skin in whole degrees (bits 57-63, 0-127).
  */
 static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
-static volatile ULONG64 gBoard[4] = { 0, 0, 0, 0x4452414f42343657ULL };     /* thermistors, skin mC, reads */
+static volatile ULONG64 gBoard[4] = { 0, 0, 0, 0x4452414f42343657ULL };     /* thermistors, skin | charge skin mC, reads */
 
 typedef enum { Woa64ShutdownNoReboot, Woa64ShutdownReboot, Woa64ShutdownPowerOff } WOA64_SHUTDOWN_ACTION;
 typedef NTSTATUS (NTAPI *NT_SHUTDOWN_SYSTEM)(WOA64_SHUTDOWN_ACTION Action);
@@ -106,7 +127,14 @@ typedef struct _DEVICE_CONTEXT {
     WDFTIMER        DvfsTimer;
     FAST_MUTEX      AcpmLock;          /* one ACPM request at a time in this driver (two timers) */
     LONG            HottestC, SkinMc;  /* for the DVFS caps */
+    LONG            ChargeMc;          /* VIRTUAL-SKIN-CHARGE */
     BOOLEAN         Stopping, NtcOk, NtcTried;
+    BOOLEAN         DvfsFloored;       /* at a stop: every cluster set to its lowest step */
+    FAST_MUTEX      CtlLock;           /* the controllers' state (Woa64ThermalCtl.h): both timers */
+    PCALLBACK_OBJECT ChargeCb;         /* \Callback\Woa64Charge */
+    PVOID           StopCbReg;         /* Woa64Battery's STOP, on the same object */
+    volatile LONG   StopOnce;
+    ULONG           CdvTraces;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -339,9 +367,9 @@ static BOOLEAN NtcStart(PDEVICE_CONTEXT Ctx)
  * thousandths): the largest of 0.05 quiet + 0.7 soc + 0.25 gnss_tcxo - 220, 0.626 modem + 0.203 rffe + 0.052 soc, and
  * 0.15 quiet + 0.55 rffe + 0.15 usb_conn + 0.15 charger - 1000. FALSE until every channel gave a plausible value.
  */
-static BOOLEAN LookBoard(PDEVICE_CONTEXT Ctx, PLONG Skin)
+static BOOLEAN LookBoard(PDEVICE_CONTEXT Ctx, PLONG Skin, PLONG Charge)
 {
-    LONG Mc[NNTC], S1, S2, S3;
+    LONG Mc[NNTC], S1, S2, S3, C1, C2;
     ULONG64 Packed = 0;
     ULONG i;
 
@@ -366,9 +394,12 @@ static BOOLEAN LookBoard(PDEVICE_CONTEXT Ctx, PLONG Skin)
     S2 = (626 * Mc[0] + 203 * Mc[2] + 52 * Mc[4]) / 1000;
     S3 = (150 * Mc[1] + 550 * Mc[2] + 150 * Mc[3] + 150 * Mc[5]) / 1000 - 1000;
     *Skin = max(S1, max(S2, S3));
+    C1 = (209 * Mc[0] + 368 * Mc[2] + 261 * Mc[4] + 146 * Mc[5]) / 1000 + 300;     /* VIRTUAL-SKIN-CHARGE */
+    C2 = (606 * Mc[1] + 429 * Mc[2]) / 1000 + 10;
+    *Charge = max(C1, C2);
     Ctx->SocTherm = Mc[4];
     gBoard[0] = Packed;
-    gBoard[1] = (ULONG64)(ULONG)*Skin;
+    gBoard[1] = (ULONG64)(ULONG)*Skin | ((ULONG64)(ULONG)*Charge << 32);
     gBoard[2]++;
     return TRUE;
 }
@@ -406,8 +437,144 @@ VOID ThermPowerOffThread(PVOID Context)
     if (Shutdown != NULL) {
         Shutdown(Woa64ShutdownPowerOff);            /* returns only if it failed */
     }
-    TRACE("TOFF", 0xdead, Shutdown != NULL);
+    TRACE("TOFF", 0xdead, Shutdown != NULL);        /* (a second caller's may fail: the fallback timer is armed) */
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/*
+ * Before a power-off: the PMIC's restart features off, as Google's PMIC RTC driver does in its shutdown hook and AkIOS
+ * does before its power-off -- SMPL (sudden momentary power loss restart, RTC 0x02 bit 0) and WTSR with its cold reset
+ * (RTC 0x03 bits 0 and 4). Left on, as the bootloader leaves them, the PMIC takes the power-off for a fault and starts
+ * the phone again (seen with AkIOS on this phone: Shut Down came back up). ACPM's PMIC channel, update requests.
+ * Only on this driver's own stops: a restart, and the watchdogs' resets, keep them.
+ */
+static VOID RtcBeforePowerOff(PDEVICE_CONTEXT Ctx)
+{
+    static const ULONG Reg[2] = { RTC_SMPL, RTC_WTSR }, Mask[2] = { 0x01, 0x11 };
+    ULONG i, Res = 0;
+
+    for (i = 0; i < 2; i++) {
+        ULONG Cmd[4];
+        NTSTATUS Status;
+
+        Cmd[0] = (RTC_TYPE << 8) | Reg[i];
+        Cmd[1] = 2u | (0u << 8) | (Mask[i] << 16);              /* update: value 0 under the mask */
+        Cmd[2] = 0;
+        Cmd[3] = 0;
+        if (!PmicLock()) {
+            continue;
+        }
+        Status = AcpmXfer(Ctx, PMIC_CHANNEL, Cmd);
+        PmicUnlock();
+        Res |= (NT_SUCCESS(Status) && (Cmd[1] >> 24) == 0 ? 1u : 0u) << i;
+    }
+    TRACE("TRTC", Res, 0);
+}
+
+/* the charge limit to Woa64Battery (0 none, W64T_CHARGE_OFF stopped, else mA) */
+static VOID ChargePublish(PDEVICE_CONTEXT Ctx, ULONG LimitMa)
+{
+    if (Ctx->ChargeCb != NULL) {
+        ExNotifyCallback(Ctx->ChargeCb, (PVOID)(ULONG_PTR)WOA64_CHARGE_MSG,
+                         (PVOID)(ULONG_PTR)(((ULONG64)(ULONG)Ctx->ChargeMc << 32) | (LimitMa & 0xffff)));
+    }
+}
+
+static KTIMER gOffTimer;
+static KDPC gOffDpc;
+
+static VOID OffFallbackDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(A1);
+    UNREFERENCED_PARAMETER(A2);
+    TRACE("TOFF", 0xfa11bac0, 0);
+    Woa64ThermalSystemOff();
+}
+
+/*
+ * A stop: charging off now (Woa64Battery), the clocks to their lowest (the next DVFS look), the fallback armed, then
+ * Windows shut down and powered off the orderly way in a system thread.
+ */
+static VOID ThermStop(PDEVICE_CONTEXT Ctx)
+{
+    HANDLE Thread;
+    OBJECT_ATTRIBUTES Oa;
+    LARGE_INTEGER Due;
+
+    if (InterlockedExchange(&Ctx->StopOnce, 1) != 0) {
+        return;
+    }
+    Ctx->Stopping = TRUE;
+    gDiag[7] |= 1ULL << 56;
+    ChargePublish(Ctx, W64T_CHARGE_OFF);
+    if (gTestShiftMc == 0) {
+        RtcBeforePowerOff(Ctx);
+    } else {
+        TRACE("TRTC", 0x7e57, 0);                   /* test shift set: the PMIC's restart left on, a reset keeps the log */
+    }
+    KeInitializeDpc(&gOffDpc, OffFallbackDpc, NULL);
+    KeInitializeTimer(&gOffTimer);
+    Due.QuadPart = -(LONGLONG)POWEROFF_FALLBACK_S * 10000000LL;
+    KeSetTimer(&gOffTimer, Due, &gOffDpc);
+    InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, ThermPowerOffThread, NULL))) {
+        ZwClose(Thread);
+    }
+}
+
+/* Woa64Battery's stop (its battery at 68 C): the same way off, with the PMIC prepared (passive level: its tick) */
+static volatile LONG gSelfMsgs;             /* every message seen on the object (own included): the delivery works */
+
+static VOID StopMsg(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+{
+    if (InterlockedIncrement(&gSelfMsgs) == 1) {
+        TRACE("TSLF", (ULONG64)(ULONG_PTR)Argument1, (ULONG64)(ULONG_PTR)Argument2);
+    }
+    if ((ULONG)(ULONG_PTR)Argument1 == WOA64_STOP_MSG && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        TRACE("TBST", (ULONG64)(ULONG_PTR)Argument2, 0);
+        ThermStop((PDEVICE_CONTEXT)CallbackContext);
+    }
+}
+
+/* the controllers' state into gDiag[7] */
+static VOID CtlDiag(PDEVICE_CONTEXT Ctx)
+{
+    LONG Cd = Ctx->ChargeMc / 1000;
+
+    gDiag[7] = (ULONG64)(Ctx->HotInARow & 0xff) | ((ULONG64)(W64tMaxSeverity(0) & 0xf) << 8) |
+               ((ULONG64)(W64tMaxSeverity(1) & 0xf) << 12) | ((ULONG64)(UCHAR)gW64tState[W64T_CD_LITTLE] << 16) |
+               ((ULONG64)(UCHAR)gW64tState[W64T_CD_MID] << 24) | ((ULONG64)(UCHAR)gW64tState[W64T_CD_BIG] << 32) |
+               ((ULONG64)(UCHAR)gW64tState[W64T_CD_GPU] << 40) | ((ULONG64)(UCHAR)gW64tState[W64T_CD_FCC] << 48) |
+               (Ctx->Stopping ? 1ULL << 56 : 0) | ((ULONG64)(Cd < 0 ? 0 : Cd > 127 ? 127 : Cd) << 57);
+}
+
+/*
+ * Android's controllers, one look (every 2 s, with a fresh board reading): severities, the PIDs when due, the states
+ * the DVFS governor caps by and the charge limit for Woa64Battery. Traces: TSEV (a severity changed: skin << 32 |
+ * charge skin, mC; skin severity << 8 | charge severity), TCDV (a state changed: L/M/B/GPU/fcc a byte each; the
+ * charge limit), budget-limited.
+ */
+static VOID CtlLook(PDEVICE_CONTEXT Ctx)
+{
+    int R;
+
+    ExAcquireFastMutex(&Ctx->CtlLock);
+    R = W64tStep(Ctx->SkinMc, Ctx->ChargeMc, KeQueryInterruptTime() / 10000ULL);
+    ExReleaseFastMutex(&Ctx->CtlLock);
+    if (R & W64T_STEP_LEVEL) {
+        TRACE("TSEV", ((ULONG64)(ULONG)Ctx->SkinMc << 32) | (ULONG)Ctx->ChargeMc,
+              (W64tMaxSeverity(0) << 8) | W64tMaxSeverity(1));
+    }
+    if ((R & W64T_STEP_CHANGED) && Ctx->CdvTraces < 40) {
+        Ctx->CdvTraces++;
+        TRACE("TCDV", (ULONG64)(UCHAR)gW64tState[0] | ((ULONG64)(UCHAR)gW64tState[1] << 8) |
+              ((ULONG64)(UCHAR)gW64tState[2] << 16) | ((ULONG64)(UCHAR)gW64tState[3] << 24) |
+              ((ULONG64)(UCHAR)gW64tState[4] << 32), W64tChargeLimitMa());
+    }
+    CtlDiag(Ctx);
+    ChargePublish(Ctx, W64tChargeLimitMa());
 }
 
 VOID ThermTick(WDFTIMER Timer)
@@ -442,18 +609,10 @@ VOID ThermTick(WDFTIMER Timer)
             TRACE("THOT", ((ULONG64)Which << 32) | (ULONG)Hottest, Packed);
         }
         Ctx->HotInARow = Hottest >= STOP_C ? Ctx->HotInARow + 1 : 0;
-        gDiag[7] = Ctx->HotInARow;
+        gDiag[7] = (gDiag[7] & ~0xffULL) | (Ctx->HotInARow & 0xff);
         if (Ctx->HotInARow >= STOP_READS && !Ctx->Stopping) {
-            HANDLE Thread;
-            OBJECT_ATTRIBUTES Oa;
-
-            Ctx->Stopping = TRUE;
             TRACE("TSTP", ((ULONG64)Which << 32) | (ULONG)Hottest, Packed);
-            InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-            if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, ThermPowerOffThread,
-                                                NULL))) {
-                ZwClose(Thread);
-            }
+            ThermStop(Ctx);
         }
     }
     if (!Ctx->NtcTried) {
@@ -463,12 +622,15 @@ VOID ThermTick(WDFTIMER Timer)
             TRACE("TNTX", gDiag[6], 0);
         }
     } else if (Ctx->NtcOk && !Ctx->Stopping) {
-        LONG Skin;
+        LONG Skin, Charge;
 
-        if (LookBoard(Ctx, &Skin)) {
+        if (LookBoard(Ctx, &Skin, &Charge)) {
+            Skin += gTestShiftMc;
+            Charge += gTestShiftMc;
             Ctx->SkinMc = Skin;
+            Ctx->ChargeMc = Charge;
             if (gBoard[2] == 1) {
-                TRACE("TBRD", gBoard[0], Skin);
+                TRACE("TBRD", gBoard[0], ((ULONG64)(ULONG)Charge << 32) | (ULONG)Skin);
             }
             if (Skin >= 40000 && (ULONG)(Skin / 5000) > Ctx->SkinBand) {
                 Ctx->SkinBand = (ULONG)(Skin / 5000);
@@ -477,16 +639,10 @@ VOID ThermTick(WDFTIMER Timer)
             Ctx->SkinInARow = Skin >= SKIN_STOP_MC ? Ctx->SkinInARow + 1 : 0;
             Ctx->SocInARow = Ctx->SocTherm >= SOC_THERM_STOP_MC ? Ctx->SocInARow + 1 : 0;
             if (Ctx->SkinInARow >= STOP_READS || Ctx->SocInARow >= STOP_READS) {
-                HANDLE Thread;
-                OBJECT_ATTRIBUTES Oa;
-
-                Ctx->Stopping = TRUE;
                 TRACE("TSTB", ((ULONG64)(ULONG)Skin << 32) | (ULONG)Ctx->SocTherm, gBoard[0]);
-                InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-                if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, ThermPowerOffThread,
-                                                    NULL))) {
-                    ZwClose(Thread);
-                }
+                ThermStop(Ctx);
+            } else {
+                CtlLook(Ctx);
             }
         }
     }
@@ -501,9 +657,11 @@ VOID ThermTick(WDFTIMER Timer)
  * 0-3, 3 MID 4-7, 4 BIG 8), word 1 kHz, word 2 0 = set / 1 = read; the answer has the clock in word 1. Nobody else on
  * Windows uses channel 0. Every 100 ms: each processor's busy share over the last 500 ms (SystemProcessorPerformance-
  * Information), the busiest of a cluster's taken, and the lowest step at or above 1.25 times that share of the
- * cluster's top -- upwards at once, downwards after three looks in a row that want less. Caps: SoC hottest >= 75 C or
- * skin >= 41 C: BIG no higher than its middle step; >= 85 C / skin 44: every cluster; >= 92 C / skin 48: every
- * cluster at its lowest; lifted 5 C (SoC) / 2 C (skin) lower. Processors are matched to clusters by their MPIDR
+ * cluster's top -- upwards at once, downwards after three looks in a row that want less. Caps: SoC hottest >= 75 C:
+ * BIG no higher than its middle step; >= 85 C: every cluster; >= 92 C: every cluster at its lowest; lifted 5 C lower.
+ * And Android's skin controllers' state per cluster (Woa64ThermalCtl.h: state n = n steps under the top), whichever
+ * is lower; each look feeds the controllers what the cluster used (its step's power at its average busy share). At a
+ * stop every cluster goes to its lowest step and the governor ends. Processors are matched to clusters by their MPIDR
  * (Aff1 = core 0-8), not by Windows' numbering. Traces: TCPU (core of each processor, a nibble each; count), TDVS
  * (clocks as the bootloader left them), TDVF (every 20 s: MHz L<<32|M<<16|B; changes<<32|level<<24|busiest shares),
  * TDVX (given up: reads or sets failing).
@@ -544,7 +702,7 @@ static ULONG gNCpus, gLooks, gFailsInARow, gChanges, gDvfsTraces;
 static LONG64 gBusyRing[LOAD_WINDOW][MAXCPUS];
 static ULONG64 gWallRing[LOAD_WINDOW];
 static ULONG gRingAt, gRingFill;
-static LONG gHotLevel, gSkinLevel;
+static LONG gHotLevel;
 static BOOLEAN gDvfsStarted, gDvfsOff;
 static WOA64_PROC_PERF gPerf[MAXCPUS];
 static ULONG64 gRawA, gRawB;     /* bring-up: cpu 0 and 8 raw deltas (TDVR) */
@@ -599,13 +757,14 @@ static ULONG64 DvfsPacked(VOID)
  * when it wakes, so over one 100 ms look a core read 0 % idle and the next 230 % (r61), and the busiest of four such
  * readings was nearly always 100 %.
  */
-static BOOLEAN DvfsLoad(LONG Share[NCLUSTERS])
+static BOOLEAN DvfsLoad(LONG Share[NCLUSTERS], LONG Avg[NCLUSTERS])
 {
-    ULONG i, Len = 0, Old = gRingAt;
+    ULONG i, Len = 0, Old = gRingAt, Sum[NCLUSTERS] = { 0, 0, 0 }, N[NCLUSTERS] = { 0, 0, 0 };
     ULONG64 Wall = KeQueryInterruptTime(), DW = Wall - gWallRing[gRingAt];
 
     for (i = 0; i < NCLUSTERS; i++) {
         Share[i] = -1;
+        Avg[i] = -1;
     }
     if (!NT_SUCCESS(ZwQuerySystemInformation(WOA64_PROC_PERF_CLASS, gPerf, gNCpus * sizeof(gPerf[0]), &Len))) {
         return FALSE;
@@ -628,6 +787,13 @@ static BOOLEAN DvfsLoad(LONG Share[NCLUSTERS])
         if (S > Share[gCpuCluster[i]]) {
             Share[gCpuCluster[i]] = S;
         }
+        Sum[gCpuCluster[i]] += (ULONG)S;
+        N[gCpuCluster[i]]++;
+    }
+    for (i = 0; i < NCLUSTERS; i++) {
+        if (N[i] != 0) {
+            Avg[i] = (LONG)(Sum[i] / N[i]);
+        }
     }
     gWallRing[Old] = Wall;
     gRingAt = (gRingAt + 1) % LOAD_WINDOW;
@@ -637,9 +803,28 @@ static BOOLEAN DvfsLoad(LONG Share[NCLUSTERS])
     return TRUE;
 }
 
-static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, LONG Level)
+/* the highest step allowed: the SoC's hot level and the skin controllers' state, the lower */
+static ULONG DvfsCap(const CLUSTER *C, ULONG Index, LONG Level)
 {
-    ULONG Want = 0, Cap = C->NSteps - 1, Target;
+    ULONG Cap = C->NSteps - 1;
+    LONG State = gW64tState[Index];
+
+    if (Level >= 3) {
+        Cap = 0;
+    } else if (Level == 2 || (Level == 1 && C->Domain == 4)) {
+        Cap = (C->NSteps - 1) / 2;
+    }
+    if (State > 0) {
+        ULONG Ctl = (ULONG)State >= C->NSteps - 1 ? 0 : C->NSteps - 1 - (ULONG)State;
+
+        Cap = Ctl < Cap ? Ctl : Cap;
+    }
+    return Cap;
+}
+
+static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, ULONG Cap)
+{
+    ULONG Want = 0, Target;
 
     if (Share < 0) {
         return;
@@ -648,11 +833,6 @@ static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, LONG Level)
     Target = (ULONG)C->Steps[C->NSteps - 1] * (ULONG)Share * 125 / 10000;
     while (Want < C->NSteps - 1 && C->Steps[Want] < Target) {
         Want++;
-    }
-    if (Level >= 3) {
-        Cap = 0;
-    } else if (Level == 2 || (Level == 1 && C->Domain == 4)) {
-        Cap = (C->NSteps - 1) / 2;
     }
     Want = Want > Cap ? Cap : Want;
     if (Want < C->Now && ++C->LowerWanted < 3 && C->Now <= Cap) {
@@ -680,7 +860,7 @@ static VOID DvfsStart(PDEVICE_CONTEXT Ctx)
 {
     ULONG i, N = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), Read = 0;
     ULONG64 Cores = 0;
-    LONG Share[NCLUSTERS];
+    LONG Share[NCLUSTERS], Avg[NCLUSTERS];
 
     gDvfsStarted = TRUE;
     gNCpus = N > MAXCPUS ? MAXCPUS : N;
@@ -710,7 +890,7 @@ static VOID DvfsStart(PDEVICE_CONTEXT Ctx)
         return;
     }
     gDvfs[0] = DvfsPacked();
-    (VOID)DvfsLoad(Share);          /* the first counts */
+    (VOID)DvfsLoad(Share, Avg);     /* the first counts */
 }
 
 /*
@@ -945,14 +1125,13 @@ static VOID DvfsWho(VOID)
 
 static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
 {
-    static const LONG HotUp[3] = { 75, 85, 92 }, SkinUp[3] = { 41, 44, 48 };
-    LONG Share[NCLUSTERS], Level;
+    static const LONG HotUp[3] = { 75, 85, 92 };
+    LONG Share[NCLUSTERS], Avg[NCLUSTERS], Level;
     ULONG i;
 
     gHotLevel = DvfsLevel(Ctx->HottestC, gHotLevel, HotUp, 5);
-    gSkinLevel = Ctx->SkinMc > 0 ? DvfsLevel(Ctx->SkinMc / 1000, gSkinLevel, SkinUp, 2) : 0;
-    Level = gHotLevel > gSkinLevel ? gHotLevel : gSkinLevel;
-    if (!DvfsLoad(Share)) {
+    Level = gHotLevel;
+    if (!DvfsLoad(Share, Avg)) {
         gDvfs[2]++;
         if (++gFailsInARow >= 10) {
             gDvfsOff = TRUE;
@@ -961,8 +1140,16 @@ static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
         return;
     }
     for (i = 0; i < NCLUSTERS && !gDvfsOff; i++) {
-        DvfsGovern(Ctx, &gClusters[i], Share[i], Level);
+        DvfsGovern(Ctx, &gClusters[i], Share[i], DvfsCap(&gClusters[i], i, Level));
     }
+    ExAcquireFastMutex(&Ctx->CtlLock);
+    for (i = 0; i < NCLUSTERS; i++) {
+        if (Avg[i] >= 0) {
+            W64tPowerLook((int)i, (int)(gClusters[i].NSteps - 1 - gClusters[i].Now), Avg[i]);
+        }
+    }
+    W64tLookDone();
+    ExReleaseFastMutex(&Ctx->CtlLock);
     gLooks++;
     gDvfs[0] = DvfsPacked();
     gDvfs[1] = gChanges;
@@ -979,7 +1166,7 @@ static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
     }
     if ((gLooks == 10 || gLooks % 200 == 0) && gDvfsTraces < 13) {
         gDvfsTraces++;
-        TRACE("TDVF", gDvfs[0], ((ULONG64)gChanges << 32) | ((ULONG64)(UCHAR)Level << 24) |
+        TRACE("TDVF", gDvfs[0], ((ULONG64)gChanges << 32) | ((ULONG64)(UCHAR)(Level | (W64tMaxSeverity(0) << 4)) << 24) |
               ((ULONG64)(UCHAR)gClusters[0].Share << 16) | ((ULONG64)(UCHAR)gClusters[1].Share << 8) |
               (UCHAR)gClusters[2].Share);
     }
@@ -989,12 +1176,27 @@ VOID DvfsTick(WDFTIMER Timer)
 {
     PDEVICE_CONTEXT Ctx = GetContext(WdfTimerGetParentObject(Timer));
 
+    if (Ctx->Stopping) {
+        if (!Ctx->DvfsFloored && gDvfsStarted && !gDvfsOff) {
+            ULONG i;
+
+            Ctx->DvfsFloored = TRUE;
+            for (i = 0; i < NCLUSTERS; i++) {
+                if (DvfsSet(Ctx, &gClusters[i], gClusters[i].Steps[0])) {
+                    gClusters[i].Now = 0;
+                }
+            }
+            gDvfs[0] = DvfsPacked();
+            TRACE("TDVZ", gDvfs[0], 0);
+        }
+        return;                     /* not re-armed: the clocks stay at their lowest */
+    }
     if (!gDvfsStarted) {
         DvfsStart(Ctx);
     } else if (!gDvfsOff) {
         DvfsLook(Ctx);
     }
-    if (!gDvfsOff && !Ctx->Stopping) {
+    if (!gDvfsOff) {
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(DVFS_PERIOD_MS));
     }
 }
@@ -1015,6 +1217,22 @@ NTSTATUS ThermPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST T
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     TRACE("TCHN", SramRd(Ctx, ACPM_INITDATA + SHMEM_NUM_CHANS), SramRd(Ctx, ACPM_INITDATA + SHMEM_CHANS));
+    if (Ctx->ChargeCb == NULL) {
+        UNICODE_STRING Name;
+        OBJECT_ATTRIBUTES Oa;
+        NTSTATUS Status;
+
+        /* permanent, or the name goes with ExCreateCallback's handle and Woa64Battery opens an object of its own (r85) */
+        RtlInitUnicodeString(&Name, L"\\Callback\\Woa64Charge");
+        InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+        Status = ExCreateCallback(&Ctx->ChargeCb, &Oa, TRUE, TRUE);
+        if (!NT_SUCCESS(Status)) {
+            Ctx->ChargeCb = NULL;
+        } else {
+            Ctx->StopCbReg = ExRegisterCallback(Ctx->ChargeCb, StopMsg, Ctx);
+        }
+        TRACE("TCBK", ((ULONG64)(ULONG)Status << 32) | (ULONG)gTestShiftMc, (ULONG_PTR)Ctx->ChargeCb);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1023,6 +1241,14 @@ NTSTATUS ThermReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     PDEVICE_CONTEXT Ctx = GetContext(Device);
 
     UNREFERENCED_PARAMETER(Translated);
+    if (Ctx->StopCbReg != NULL) {
+        ExUnregisterCallback(Ctx->StopCbReg);
+        Ctx->StopCbReg = NULL;
+    }
+    if (Ctx->ChargeCb != NULL) {
+        ObDereferenceObject(Ctx->ChargeCb);
+        Ctx->ChargeCb = NULL;
+    }
     if (Ctx->Mbox != NULL) {
         MmUnmapIoSpace((PVOID)Ctx->Mbox, ACPM_MBOX_SIZE);
         Ctx->Mbox = NULL;
@@ -1074,6 +1300,7 @@ NTSTATUS ThermDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     Ctx = GetContext(Device);
     ExInitializeFastMutex(&Ctx->AcpmLock);
+    ExInitializeFastMutex(&Ctx->CtlLock);
 
     /* one-shot, re-armed by each tick; passive level (ACPM's polling stalls for up to 100 ms) */
     WDF_TIMER_CONFIG_INIT(&TimerConfig, ThermTick);
@@ -1099,6 +1326,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ULONG Value = 0;
     NTSTATUS Status;
     DECLARE_CONST_UNICODE_STRING(Name, L"MonitorTrace");
+    DECLARE_CONST_UNICODE_STRING(Shift, L"TestShiftC");
 
     WDF_DRIVER_CONFIG_INIT(&Config, ThermDeviceAdd);
     Status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, &Driver);
@@ -1108,6 +1336,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
         if (NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
             gTrace = Value == 1;
+        }
+        Value = 0;
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &Shift, &Value)) && Value <= 30) {
+            gTestShiftMc = (LONG)Value * 1000;      /* only ever hotter than real: never hides heat */
         }
         WdfRegistryClose(Key);
     }
