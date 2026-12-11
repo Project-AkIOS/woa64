@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Woa64Ril: the RIL driver RILAdaptationService.exe loads (a user-mode DLL) and the first RIL instance's
-     settings, which are the modem vendor's to provide. akita's modem has no driver yet: this one (stage A)
-     answers every request as a phone whose radio is present but off and whose SIM slot is empty.
+     settings, which are the modem vendor's to provide. This one (stage B) talks to the modem through Woa64Modem's
+     \\.\Woa64Modem (radio power, baseband version, SIM presence, registration, signal) and, while the modem is not
+     online, answers as a phone whose radio is present but off and whose SIM slot is empty (stage A).
      Without a RIL driver the service, a critical process, stops the system. The device and queue values are those
      of Microsoft's own modem drivers in the image (EMB.inf: MODEM\MSRIL under the MODEM\MUX multiplexer). -->
 <Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Ril">
