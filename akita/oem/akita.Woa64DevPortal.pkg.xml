@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64DevPortal (bring-up): Windows Device Portal on from the first boot, without its pairing/authentication, so
+     the phone can be inspected over USB (IP over USB, https://127.0.0.1:10443) while no one is at it. Same values as
+     Settings > Update & security > For developers with "Device Portal" on and "Authentication" off; the service still
+     needs developer mode unless RequireDevUnlock is 0. Bring-up only: leave this package out of a release image. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64DevPortal">
+  <Components>
+    <OSComponent>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.software)\Microsoft\Windows\CurrentVersion\WebManagement\Service">
+          <RegValue Name="RequireDevUnlock" Value="00000000" Type="REG_DWORD"/>
+        </RegKey>
+        <!-- what the For developers page's "Authentication" switch writes (off = Disabled 1) -->
+        <RegKey KeyName="$(hklm.software)\Microsoft\Windows\CurrentVersion\WebManagement\Authentication">
+          <RegValue Name="Disabled" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.system)\ControlSet001\Services\WebManagement">
+          <RegValue Name="Start" Value="00000002" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>

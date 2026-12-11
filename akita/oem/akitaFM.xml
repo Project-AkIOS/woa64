@@ -18,6 +18,7 @@
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Modem.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64TileMigration.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64NavBar.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64DevPortal.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64RootCerts.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64MsRoots.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64SecPolicy.spkg"/>
