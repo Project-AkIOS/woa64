@@ -51,12 +51,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Woa64Modem.c" />
-    <ClCompile Include="f2fs_ro.c" />
-    <ClCompile Include="ext4_ro.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Woa64Modem.h" />
-    <ClInclude Include="f2fs_ro.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="Woa64Modem.inf" />

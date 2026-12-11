@@ -56,7 +56,7 @@ AddReg         = Woa64Modem_Parameters
 ; HandoverInPlace, SaveNv, AndroidPartitions (0: files only), PreferSavedNv (0: the modem's saves are never sent).
 [Woa64Modem_Parameters]
 HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
-HKR, "Parameters", "Steps", %REG_DWORD%, 0x00000001
+HKR, "Parameters", "Steps", %REG_DWORD%, 0x00000009
 
 [Woa64Modem_Inst.NT.Wdf]
 KmdfService = Woa64Modem, Woa64Modem_WdfSect

@@ -38,8 +38,8 @@
  * modem_a partition's images/default/modem.bin), handover.bin (161 bytes), nv_normal.bin, nv_protected.bin,
  * replay_region.bin. The last four are this phone's alone (calibration, identity): never in a shared image.
  *
- * This phone's own files are taken from where Android keeps them, read-only, when they can be: the f2fs partitions
- * of the disk Windows runs from (found by their GPT names; read through the whole disk's device, f2fs_ro.c):
+ * This phone's own files are taken from where Android keeps them, read-only, when they can be: Android's f2fs
+ * partitions as files, \??\Android_<partition>\... (Woa64AndroidVol's read-only disks, read by Woa64F2fs):
  *   "efs" (else "efs_backup")   /nv_normal.bin, /nv_protected.bin
  *   "modem_userdata"            /replay_region.bin
  *   "persist"                   /modem/cpsha: the last 64 bytes of the handover block (the rest stays handover.bin's)
@@ -74,8 +74,6 @@
 #include <ntdddisk.h>
 #include <ntddscsi.h>
 #include "Woa64Modem.h"
-#include "f2fs_ro.h"
-#include "ext4_ro.h"
 
 /* ---- where things are: PCIe channel 0 (hakios.akita_pcie0.c) ---- */
 
@@ -284,11 +282,11 @@ typedef struct _TOC_ENTRY {
 #define PART_EFS_BACKUP         1u
 #define PART_MODEM_USERDATA     2u
 #define PART_PERSIST            3u
-#define PART_MODEM_A            4u      /* ext4: images/default/modem.bin */
+#define PART_MODEM_A            4u      /* ext4 (Woa64Ext4): images/default/modem.bin */
 #define PART_MODEM_B            5u
 #define PART_COUNT              6u
-#define FW_BOUNCE               0x10000u    /* the firmware partition's reads go through 64 KiB (aligned) */
-#define FW_PATH                 "images/default/modem.bin"
+#define FW_PATH                 "/images/default/modem.bin"
+#define PARTS_WAIT_TRIES        60u             /* every 500 ms: Android's partitions may come after us at boot */
 #define PART_NONE               0xffu
 #define PF_NV_NORMAL            0u
 #define PF_NV_PROTECTED         1u
@@ -296,8 +294,6 @@ typedef struct _TOC_ENTRY {
 #define PF_CPSHA                3u
 #define SOURCE_FILE             5u              /* (1 to 4: partition + 1) the firmware directory's file */
 #define SOURCE_SAVED            6u              /* what the modem saved under Windows */
-#define DISKS_MOST              16u
-#define LAYOUT_ENTRIES          128u
 #define HANDOVER_CPSHA          0x60u           /* the handover block's last field: 64 characters */
 #define CPSHA_SIZE              64u
 #define NV_MARK_MAGIC           0x564e3657u     /* "W6NV" */
@@ -324,6 +320,7 @@ extern void Woa64ModemHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
 extern ULONG64 Woa64ModemSmc(ULONG64 Function, ULONG64 A1, ULONG64 A2, ULONG64 A3, ULONG64 A4);
 static BOOLEAN gTrace;
 static LONG gTraceLeft = 128, gFrameTraceLeft = 40;
+static LONG gAnswerTraces;           /* M8AN: answers looked at (step 8's, outside the budget) */
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
                                 Woa64ModemHvcTrace(TAG4(t), (ULONG64)(a), (ULONG64)(b)); } while (0)
@@ -377,11 +374,7 @@ static struct {
     /* the firmware */
     WCHAR   Dir[200];
     UNICODE_STRING DirU;
-    HANDLE  FwFile;                 /* modem.bin from FirmwareDir, or */
-    HANDLE  FwDisk;                 /* the disk with modem_a/_b (its own handle: kept open while the download runs) */
-    ULONG64 FwBase, FwPartBytes;
-    ext4_ro_file *FwExt;
-    UCHAR   *FwBounce;
+    HANDLE  FwFile;                 /* modem.bin: from Android's modem_a/_b, or FirmwareDir's */
     ULONG   FwSource;               /* 0 none, 1 the file, 2 modem_a, 3 modem_b */
     ULONG64 FwSize;
     TOC_ENTRY Toc[TOC_ENTRIES];
@@ -390,14 +383,7 @@ static struct {
     USHORT  FrameCount;
     UCHAR   ChannelCount[256];
     USHORT  Token;
-    /* Android's partitions */
-    struct {
-        HANDLE  Disk;                   /* the whole disk, read-only */
-        ULONG64 Offset[PART_COUNT], Length[PART_COUNT];     /* bytes; Length 0: no such partition */
-        ULONG64 Base, Size;             /* the partition the reader is on */
-        UCHAR   *Bounce;                /* a page the disk reads into */
-        ULONG   DiskIndex;              /* \Device\Harddisk<n> */
-    } Parts;
+    BOOLEAN PartsWaited;            /* Android's partitions waited for once */
     struct {
         BOOLEAN Known;
         ULONG   Size;
@@ -1129,7 +1115,9 @@ static void PathOf(PCWSTR Name, UNICODE_STRING *Path, WCHAR *Buffer, USHORT Byte
     Path->Buffer = Buffer;
     Path->Length = 0;
     Path->MaximumLength = Bytes;
-    (void)RtlAppendUnicodeStringToString(Path, &M.DirU);
+    if (Name[0] != L'\\') {                     /* (a whole path: as it is) */
+        (void)RtlAppendUnicodeStringToString(Path, &M.DirU);
+    }
     (void)RtlAppendUnicodeToString(Path, Name);
 }
 
@@ -1210,6 +1198,33 @@ static NTSTATUS ReadWholeFile(PCWSTR Name, ULONG Least, ULONG Most, UCHAR **Data
     return STATUS_SUCCESS;
 }
 
+/*
+ * The firmware directory, made if missing (r82: the saves failed c000003a: with this phone's files read from Android's
+ * partitions nothing had ever put the directory there).
+ */
+static NTSTATUS DirMake(void)
+{
+    UNICODE_STRING Dir = M.DirU;
+    OBJECT_ATTRIBUTES Oa;
+    IO_STATUS_BLOCK Io;
+    HANDLE H;
+    NTSTATUS Status;
+
+    while (Dir.Length >= sizeof(WCHAR) && Dir.Buffer[Dir.Length / sizeof(WCHAR) - 1] == L'\\') {
+        Dir.Length -= sizeof(WCHAR);                /* (no trailing backslash on a directory name) */
+    }
+    Io.Information = 0;
+    InitializeObjectAttributes(&Oa, &Dir, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile(&H, FILE_LIST_DIRECTORY | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+                          FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (NT_SUCCESS(Status)) {
+        ZwClose(H);
+    }
+    TRACE("MDIR", (ULONG)Status, Io.Information);
+    return Status;
+}
+
 static NTSTATUS WriteWholeFile(PCWSTR Name, const UCHAR *Data, ULONG Length)
 {
     WCHAR Buffer[260];
@@ -1224,6 +1239,11 @@ static NTSTATUS WriteWholeFile(PCWSTR Name, const UCHAR *Data, ULONG Length)
     InitializeObjectAttributes(&Oa, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     Status = ZwCreateFile(&File, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0);
+    if (Status == STATUS_OBJECT_PATH_NOT_FOUND && NT_SUCCESS(DirMake())) {
+        Status = ZwCreateFile(&File, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                              FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
+                              FILE_WRITE_THROUGH, NULL, 0);
+    }
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
@@ -1323,203 +1343,89 @@ static void BufferFree(UCHAR **Data, ULONG Size)
     }
 }
 
-static void PartsClose(void)
-{
-    if (M.Parts.Disk != NULL) {
-        ZwClose(M.Parts.Disk);
-        M.Parts.Disk = NULL;
-    }
-    if (M.Parts.Bounce != NULL) {
-        RtlSecureZeroMemory(M.Parts.Bounce, PAGE_SIZE);
-        ExFreePoolWithTag(M.Parts.Bounce, POOL_TAG);
-        M.Parts.Bounce = NULL;
-    }
-    RtlZeroMemory(M.Parts.Length, sizeof(M.Parts.Length));
-}
-
-/* a GPT entry's name (36 characters, ended by a zero if shorter) against one of ours */
-static BOOLEAN PartNameIs(const WCHAR *Name, PCWSTR Want)
-{
-    ULONG i;
-
-    for (i = 0; i < 36; i++) {
-        if (Name[i] != Want[i]) {
-            return FALSE;
-        }
-        if (Want[i] == 0) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-/*
- * The disk that holds Android's partitions: the first of \Device\Harddisk0..15 whose GPT has one of the names. It is
- * the UFS logical unit Windows itself runs from on this phone (MainOS and Data are entries of the same table), so
- * its stack is up long before this driver starts. The whole disk's device is opened for reading (sharing everything:
- * the volumes on it stay as they are) and read at each partition's offset: no volume of Android's partitions is
- * opened, so no file system of Windows is asked to look at them on this driver's account. Nothing is written.
- */
-static BOOLEAN PartsOpen(void)
+/* \??\Android_<partition> and Path (names between '/'), Woa64AndroidVol's link to a partition of Android's */
+static BOOLEAN PartPath(ULONG Part, const char *Path, WCHAR *Buffer, ULONG Chars)
 {
     static const PCWSTR Names[PART_COUNT] = { L"efs", L"efs_backup", L"modem_userdata", L"persist", L"modem_a", L"modem_b" };
-    const ULONG Bytes = (ULONG)FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) +
-                        LAYOUT_ENTRIES * (ULONG)sizeof(PARTITION_INFORMATION_EX);
-    DRIVE_LAYOUT_INFORMATION_EX *Layout;
-    ULONG Disk, Found = 0, Opened = 0, i, n;
+    UNICODE_STRING S;
+    ULONG n;
 
-    if (M.Parts.Disk != NULL) {
-        return TRUE;
-    }
-    Layout = (DRIVE_LAYOUT_INFORMATION_EX *)ExAllocatePoolWithTag(PagedPool, Bytes, POOL_TAG);
-    M.Parts.Bounce = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, PAGE_SIZE, POOL_TAG);    /* a page: aligned as disks ask */
-    if (Layout == NULL || M.Parts.Bounce == NULL) {
-        if (Layout != NULL) {
-            ExFreePoolWithTag(Layout, POOL_TAG);
+    S.Buffer = Buffer;
+    S.Length = 0;
+    S.MaximumLength = (USHORT)((Chars - 1) * sizeof(WCHAR));
+    (void)RtlAppendUnicodeToString(&S, L"\\??\\Android_");
+    (void)RtlAppendUnicodeToString(&S, Names[Part]);
+    for (n = 0; Path[n] != 0; n++) {
+        if (S.Length + sizeof(WCHAR) > S.MaximumLength || (UCHAR)Path[n] >= 0x80) {
+            return FALSE;
         }
-        PartsClose();
-        return FALSE;
+        S.Buffer[S.Length / sizeof(WCHAR)] = Path[n] == '/' ? L'\\' : (WCHAR)Path[n];
+        S.Length += sizeof(WCHAR);
     }
-    for (Disk = 0; Disk < DISKS_MOST && Found == 0; Disk++) {
-        WCHAR Buffer[48], Digits[8];
-        UNICODE_STRING Path, Number;
-        OBJECT_ATTRIBUTES Oa;
-        IO_STATUS_BLOCK Io;
-        SCSI_ADDRESS Address;
-        HANDLE File;
-        NTSTATUS Status;
-
-        Path.Buffer = Buffer;
-        Path.Length = 0;
-        Path.MaximumLength = sizeof(Buffer);
-        Number.Buffer = Digits;
-        Number.Length = 0;
-        Number.MaximumLength = sizeof(Digits);
-        (void)RtlIntegerToUnicodeString(Disk, 10, &Number);
-        (void)RtlAppendUnicodeToString(&Path, L"\\Device\\Harddisk");
-        (void)RtlAppendUnicodeStringToString(&Path, &Number);
-        (void)RtlAppendUnicodeToString(&Path, L"\\Partition0");
-        InitializeObjectAttributes(&Oa, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-        Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Oa, &Io, NULL, 0,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-        if (!NT_SUCCESS(Status)) {
-            continue;
-        }
-        Opened++;
-        RtlZeroMemory(Layout, Bytes);
-        Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, Layout, Bytes);
-        if (NT_SUCCESS(Status) && Layout->PartitionStyle == PARTITION_STYLE_GPT) {
-            ULONG Count = Layout->PartitionCount < LAYOUT_ENTRIES ? Layout->PartitionCount : LAYOUT_ENTRIES;
-
-            for (i = 0; i < Count; i++) {
-                const PARTITION_INFORMATION_EX *E = &Layout->PartitionEntry[i];
-
-                if (E->PartitionStyle != PARTITION_STYLE_GPT || E->StartingOffset.QuadPart <= 0 ||
-                    E->PartitionLength.QuadPart < 16 * (LONGLONG)F2FS_RO_BLOCK) {
-                    continue;
-                }
-                for (n = 0; n < PART_COUNT; n++) {
-                    if ((Found & (1u << n)) == 0 && PartNameIs(E->Gpt.Name, Names[n])) {
-                        M.Parts.Offset[n] = (ULONG64)E->StartingOffset.QuadPart;
-                        M.Parts.Length[n] = (ULONG64)E->PartitionLength.QuadPart;
-                        Found |= 1u << n;
-                    }
-                }
-            }
-        }
-        if (Found == 0) {
-            ZwClose(File);
-            continue;
-        }
-        M.Parts.Disk = File;
-        M.Parts.DiskIndex = Disk;
-        /* which unit of which controller it is (on this phone: UFS logical unit 0), for the trace alone */
-        RtlZeroMemory(&Address, sizeof(Address));
-        (void)ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_SCSI_GET_ADDRESS, NULL, 0, &Address, sizeof(Address));
-        TRACE("MFSD", Disk | (Found << 8) | (Layout->PartitionCount << 16),
-              Address.Lun | ((ULONG)Address.TargetId << 8) | ((ULONG)Address.PathId << 16) | ((ULONG)Address.PortNumber << 24));
-    }
-    ExFreePoolWithTag(Layout, POOL_TAG);
-    if (M.Parts.Disk == NULL) {
-        TRACE("MFSD", 0xffffffffu, Opened);         /* no disk has them: the disks that could be opened */
-        PartsClose();
-        return FALSE;
-    }
+    S.Buffer[S.Length / sizeof(WCHAR)] = 0;
     return TRUE;
 }
 
-/* f2fs_ro's "read a block": of the partition M.Parts.Base, through the page (the reader's buffers are not aligned) */
-static int PartRead(void *Context, f2u32 Block, void *Buffer)
+/*
+ * Android's partitions, once: up to 30 s for Woa64AndroidVol to make them (at boot it may start after this driver).
+ * Traced (MFSD): whether efs came, and after how many tries.
+ */
+static void PartsWait(void)
 {
-    ULONG64 At = (ULONG64)Block * F2FS_RO_BLOCK;
+    WCHAR Buffer[64];
+    HANDLE File;
+    NTSTATUS Status = STATUS_OBJECT_PATH_NOT_FOUND;
+    ULONG Try;
 
-    UNREFERENCED_PARAMETER(Context);
-    if (At + F2FS_RO_BLOCK > M.Parts.Size ||
-        !NT_SUCCESS(FileRead(M.Parts.Disk, M.Parts.Base + At, M.Parts.Bounce, F2FS_RO_BLOCK))) {
-        return -1;
+    if (M.PartsWaited) {
+        return;
     }
-    RtlCopyMemory(Buffer, M.Parts.Bounce, F2FS_RO_BLOCK);
-    return 0;
+    M.PartsWaited = TRUE;
+    (void)PartPath(PART_EFS, "/", Buffer, RTL_NUMBER_OF(Buffer));     /* its root directory */
+    for (Try = 0; Try < PARTS_WAIT_TRIES && !M.Stop; Try++) {
+        OBJECT_ATTRIBUTES Oa;
+        IO_STATUS_BLOCK Io;
+        UNICODE_STRING Path;
+
+        RtlInitUnicodeString(&Path, Buffer);
+        InitializeObjectAttributes(&Oa, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = ZwCreateFile(&File, FILE_LIST_DIRECTORY | SYNCHRONIZE, &Oa, &Io, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                              FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        if (NT_SUCCESS(Status)) {
+            ZwClose(File);
+            break;
+        }
+        if (Status != STATUS_OBJECT_PATH_NOT_FOUND && Status != STATUS_OBJECT_NAME_NOT_FOUND) {
+            break;                                  /* there, but not readable: no use waiting */
+        }
+        {
+            LARGE_INTEGER Wait;
+
+            Wait.QuadPart = -500 * 10000LL;
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &Wait);
+        }
+    }
+    TRACE("MFSD", (ULONG)Status, Try);
 }
 
 /* a whole small file of one of Android's partitions, Least to Most bytes */
 static NTSTATUS PartFile(ULONG Part, const char *Path, ULONG Least, ULONG Most, UCHAR **Data, ULONG *Size)
 {
-    f2fs_ro *Fs;
-    f2fs_ro_file File;
-    UCHAR *Buffer = NULL;
-    ULONG Stage = 0;
-    int R;
+    WCHAR Buffer[128];
+    NTSTATUS Status;
 
     *Data = NULL;
     *Size = 0;
-    if (!PartsOpen() || M.Parts.Length[Part] == 0) {
-        return STATUS_NO_SUCH_DEVICE;
+    if (!PartPath(Part, Path, Buffer, RTL_NUMBER_OF(Buffer))) {
+        return STATUS_OBJECT_NAME_INVALID;
     }
-    Fs = (f2fs_ro *)ExAllocatePoolWithTag(PagedPool, sizeof(*Fs), POOL_TAG);
-    if (Fs == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    PartsWait();
+    Status = ReadWholeFile(Buffer, Least, Most, Data, Size);
+    if (!NT_SUCCESS(Status)) {
+        TRACE("MFSX", Part, (ULONG)Status);         /* not from here: the open's or the read's status */
     }
-    RtlZeroMemory(Fs, sizeof(*Fs));
-    RtlZeroMemory(&File, sizeof(File));
-    M.Parts.Base = M.Parts.Offset[Part];
-    M.Parts.Size = M.Parts.Length[Part];
-    R = f2fs_ro_mount(Fs, PartRead, NULL, M.Parts.Size / F2FS_RO_BLOCK);
-    /* the partition, which superblock copy and checkpoint pack were taken (and which are valid), the result; the
-       superblock's features and the checkpoint's flags (bit 0 clear: Android did not unmount it) */
-    TRACE("MFSM", Part | (Fs->sb_copy << 8) | (Fs->sb_valid << 12) | (Fs->cp_pack << 16) | (Fs->cp_valid << 20) |
-          ((ULONG64)(ULONG)R << 32), Fs->features | ((ULONG64)Fs->cp_flags << 32));
-    if (R == 0) {
-        Stage = 1;
-        R = f2fs_ro_lookup(Fs, Path, &File);
-    }
-    if (R == 0) {
-        Stage = 2;
-        if ((File.mode & 0xf000) != 0x8000 || File.size < Least || File.size > Most) {
-            R = F2E_RANGE;
-        }
-    }
-    if (R == 0) {
-        Stage = 3;
-        Buffer = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)File.size + 8, POOL_TAG);
-        if (Buffer == NULL) {
-            R = F2E_IO;
-        } else {
-            R = f2fs_ro_read(Fs, &File, 0, Buffer, (f2u32)File.size);
-            R = R == (int)File.size ? 0 : R < 0 ? R : F2E_CORRUPT;
-        }
-    }
-    RtlSecureZeroMemory(Fs, sizeof(*Fs));           /* (its blocks held a small file's content) */
-    ExFreePoolWithTag(Fs, POOL_TAG);
-    if (R != 0) {
-        TRACE("MFSX", Part | (Stage << 8), (ULONG)R);   /* not from here: mounted (1), found (2), sized (3); f2fs_ro's error */
-        BufferFree(&Buffer, (ULONG)File.size);
-        return Stage == 1 ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_FILE_CORRUPT_ERROR;
-    }
-    *Data = Buffer;
-    *Size = (ULONG)File.size;
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 /*
@@ -1648,8 +1554,9 @@ static void NvMarkWrite(ULONG Index, const UCHAR *Data, ULONG Size)
 
 /*
  * Step 1 alone (nothing is written anywhere, the modem is not touched): each of this phone's files fetched as the
- * later steps would and let go again, so that a first boot shows where they come from (MFSD the disk, MFSM each
- * mount, MFSF each file: compare the hash prefixes with sha256sum of the files pulled through Android). efs_backup,
+ * later steps would and let go again, so that a first boot shows where they come from (MFSD Android's partitions
+ * there, MFSX a file not read, MFSF each file: compare the hash prefixes with sha256sum of the files pulled through
+ * Android). efs_backup,
  * which the later steps only turn to when efs fails, is tried as well (MFSB: 0, or its nv_normal.bin's size and hash
  * prefix; MFSS says whether a save of the modem's would be sent).
  */
@@ -1674,7 +1581,6 @@ static void PhoneFilesProbe(void)
         TRACE("MFSB", 0, 0);
     }
     M.NvBase[0].Known = M.NvBase[1].Known = FALSE;
-    PartsClose();
 }
 
 /* the handover block's last field from Android's persist partition, when it is there: 64 hexadecimal characters */
@@ -1885,53 +1791,11 @@ static NTSTATUS HandoverGet(UCHAR **Block, ULONG *Source)
 
 /* ---- modem.bin: Android's modem_a (else modem_b, ext4), else the file in FirmwareDir ---- */
 
-/* ext4_ro's "read bytes": of the firmware partition, through the aligned bounce buffer */
-static int FwPartRead(void *Context, e4u64 Offset, void *Buffer, e4u32 Length)
-{
-    UCHAR *Dst = (UCHAR *)Buffer;
-
-    UNREFERENCED_PARAMETER(Context);
-    while (Length != 0) {
-        ULONG64 Start = Offset & ~(ULONG64)(PAGE_SIZE - 1);
-        ULONG Within = (ULONG)(Offset - Start), Span = Within + Length, Chunk;
-
-        if (Span > FW_BOUNCE) {
-            Span = FW_BOUNCE;
-        }
-        Span = (Span + PAGE_SIZE - 1) & ~(ULONG)(PAGE_SIZE - 1);
-        if (Start + Span > M.FwPartBytes ||
-            !NT_SUCCESS(FileRead(M.FwDisk, M.FwBase + Start, M.FwBounce, Span))) {
-            return -1;
-        }
-        Chunk = Span - Within;
-        if (Chunk > Length) {
-            Chunk = Length;
-        }
-        RtlCopyMemory(Dst, M.FwBounce + Within, Chunk);
-        Dst += Chunk;
-        Offset += Chunk;
-        Length -= Chunk;
-    }
-    return 0;
-}
-
 static void FwClose(void)
 {
     if (M.FwFile != NULL) {
         ZwClose(M.FwFile);
         M.FwFile = NULL;
-    }
-    if (M.FwDisk != NULL) {
-        ZwClose(M.FwDisk);
-        M.FwDisk = NULL;
-    }
-    if (M.FwExt != NULL) {
-        ExFreePoolWithTag(M.FwExt, POOL_TAG);
-        M.FwExt = NULL;
-    }
-    if (M.FwBounce != NULL) {
-        ExFreePoolWithTag(M.FwBounce, POOL_TAG);
-        M.FwBounce = NULL;
     }
     M.FwSource = 0;
     M.FwSize = 0;
@@ -1939,66 +1803,29 @@ static void FwClose(void)
 
 static NTSTATUS FwRead(ULONG64 Offset, UCHAR *Data, ULONG Length)
 {
-    if (M.FwExt != NULL) {
-        return ext4_ro_pread(M.FwExt, Offset, Data, Length) == 0 ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
-    }
     if (M.FwFile != NULL) {
         return FileRead(M.FwFile, Offset, Data, Length);
     }
     return STATUS_INVALID_DEVICE_STATE;
 }
 
-/* modem.bin in one of Android's modem partitions (read-only, a handle of its own on the whole disk) */
+/* modem.bin in one of Android's modem partitions, as a file (Woa64AndroidVol + Woa64Ext4: read only) */
 static BOOLEAN FwOpenPart(ULONG Part)
 {
-    WCHAR Buffer[48], Digits[8];
-    UNICODE_STRING Path, Number;
-    OBJECT_ATTRIBUTES Oa;
-    IO_STATUS_BLOCK Io;
+    WCHAR Buffer[128];
     NTSTATUS Status;
-    ULONG Disk;
-    int R;
 
-    if (!PartsOpen() || M.Parts.Length[Part] == 0) {
-        TRACE("MFW0", Part, 0);                     /* no such partition */
+    if (!PartPath(Part, FW_PATH, Buffer, RTL_NUMBER_OF(Buffer))) {
         return FALSE;
     }
-    M.FwBase = M.Parts.Offset[Part];
-    M.FwPartBytes = M.Parts.Length[Part];
-    Disk = M.Parts.DiskIndex;
-    PartsClose();
-    Path.Buffer = Buffer;
-    Path.Length = 0;
-    Path.MaximumLength = sizeof(Buffer);
-    Number.Buffer = Digits;
-    Number.Length = 0;
-    Number.MaximumLength = sizeof(Digits);
-    (void)RtlIntegerToUnicodeString(Disk, 10, &Number);
-    (void)RtlAppendUnicodeToString(&Path, L"\\Device\\Harddisk");
-    (void)RtlAppendUnicodeStringToString(&Path, &Number);
-    (void)RtlAppendUnicodeToString(&Path, L"\\Partition0");
-    InitializeObjectAttributes(&Oa, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwCreateFile(&M.FwDisk, GENERIC_READ | SYNCHRONIZE, &Oa, &Io, NULL, 0,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    PartsWait();
+    Status = FileOpen(Buffer, &M.FwFile, &M.FwSize);
+    TRACE("MFW1", Part, ((ULONG64)(ULONG)Status << 32) | (ULONG)M.FwSize);   /* the open's status, the size */
     if (!NT_SUCCESS(Status)) {
-        M.FwDisk = NULL;
-        TRACE("MFW0", Part, (ULONG)Status);
+        M.FwFile = NULL;
+        M.FwSize = 0;
         return FALSE;
     }
-    M.FwBounce = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, FW_BOUNCE, POOL_TAG);
-    M.FwExt = (ext4_ro_file *)ExAllocatePoolWithTag(PagedPool, sizeof(ext4_ro_file), POOL_TAG);
-    if (M.FwBounce == NULL || M.FwExt == NULL) {
-        FwClose();
-        return FALSE;
-    }
-    R = ext4_ro_open(M.FwExt, FwPartRead, NULL, M.FwPartBytes, FW_PATH);
-    TRACE("MFW1", Part | ((ULONG)(R & 0xff) << 8), M.FwExt->Size | ((ULONG64)M.FwExt->ExtentCount << 40));
-    if (R != 0) {
-        FwClose();
-        return FALSE;
-    }
-    M.FwSize = M.FwExt->Size;
     M.FwSource = Part == PART_MODEM_A ? 2 : 3;
     return TRUE;
 }
@@ -2402,7 +2229,6 @@ Out:
         RtlSecureZeroMemory(File, FileSize);
         ExFreePoolWithTag(File, POOL_TAG);
     }
-    PartsClose();
     RtlSecureZeroMemory(M.Chunk, DOWNLOAD_CHUNK);
     TRACE("M5DN", Ok, ((ULONG64)Sent << 32) | (ULONG)(NowMs() - T0));
     return Ok;
@@ -2674,6 +2500,20 @@ static ULONG FmtServe(BOOLEAN Keep)
 
             FTRACE("MFMT", Channel | (Length << 8) | ((ULONG64)Type << 32) | ((ULONG64)Id << 48),
                    Type == 1 && Length >= 12 ? (P[6] | (ULONG)P[7] << 8 | (ULONG)P[10] << 16 | (ULONG)P[11] << 24) : 0);
+            if (Type == 1 && Length >= 12 && gTrace) {
+                ULONG Token = P[6] | (ULONG)P[7] << 8;
+
+                if (Token >= 0x101 && Token <= 0x103 && InterlockedIncrement(&gAnswerTraces) <= 8) {   /* step 8's questions */
+                    ULONG64 First = 0;
+                    ULONG i;
+
+                    for (i = 0; i < 8 && 12 + i < Length; i++) {
+                        First |= (ULONG64)P[12 + i] << (8 * i);
+                    }
+                    Woa64ModemHvcTrace(TAG4("M8AN"), Id | ((ULONG64)Token << 16) |
+                                       ((ULONG64)(P[10] | (ULONG)P[11] << 8) << 32), First);
+                }
+            }
         } else {
             FTRACE("MFMT", Channel | (Length << 8), Config);
         }
@@ -2850,7 +2690,6 @@ static void ModemRun(void)
             TRACE("M2HS", ProbeSource, 0);
             BufferFree(&Probe, IPC_HANDOVER_SIZE);
         }
-        PartsClose();
     }
     if (!FirmwareOpen()) {
         return;
@@ -2882,7 +2721,6 @@ static void ModemRun(void)
     }
     /* (Android's order: the handover block; the power sequence; the image; the control words) */
     if (Handover != NULL) {
-        PartsClose();
         SharedPut(M.Ipc + IPC_HANDOVER, Handover, IPC_HANDOVER_SIZE);
         RtlSecureZeroMemory(Handover, IPC_HANDOVER_SIZE);
         ExFreePoolWithTag(Handover, POOL_TAG);
@@ -3309,7 +3147,6 @@ NTSTATUS ModemReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     RxEnd();
     /* the modem stays as it is (powered, the link up); only the files and the mappings go */
     FwClose();
-    PartsClose();
     UnmapIo(&M.Doorbell, 0x1000);
     UnmapIo(&M.S2mpu, 0x1000);
     UnmapIo(&M.SysmmuVid, 0x1000);
