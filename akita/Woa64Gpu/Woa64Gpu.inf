@@ -46,10 +46,15 @@ AddReg         = Woa64Gpu_Parameters
 
 ; MonitorTrace: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor.
 ; Steps: the last step taken (Woa64Gpu.c): 1 reads only (power status, identity, state, clock); 2 a soft reset and the
-; L2's slice hash; 3 the L2's power; 4 whether the GPU can read our memory (its MMU and MCU answering). 0: nothing.
+; L2's slice hash; 3 the L2's power; 4 whether the GPU can read our memory (its MMU and MCU answering); 5 the CSF
+; firmware read from Android's vendor partition (read only); 6 its sections and page tables, address space 0; 7 the MCU
+; started (the firmware's GLB_VERSION); 8 the global interface (ping, shader cores, timers); 9 a command stream group
+; and its queue started; 10 the first job (command-stream instructions storing two words); 11 the first compute job
+; (a shader storing a word). Then the MCU is stopped and
+; the GPU reset. 0: nothing.
 [Woa64Gpu_Parameters]
 HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
-HKR, "Parameters", "Steps", %REG_DWORD%, 0x00000004
+HKR, "Parameters", "Steps", %REG_DWORD%, 0x0000000b
 
 [Woa64Gpu_Inst.NT.Wdf]
 KmdfService = Woa64Gpu, Woa64Gpu_WdfSect
