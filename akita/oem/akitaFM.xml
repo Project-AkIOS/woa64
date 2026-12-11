@@ -13,6 +13,9 @@
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Touch.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Battery.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Thermal.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Ext4.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64F2fs.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64AndroidVol.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Gpu.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Wifi.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Modem.spkg"/>

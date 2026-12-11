@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64F2fs: read-only f2fs file system driver, loaded by Woa64AndroidVol (non-PnP, so files + service keys). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64F2fs">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="Woa64F2fs\Woa64F2fs.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64F2fs">
+          <RegValue Name="Type" Value="00000002" Type="REG_DWORD"/>
+          <RegValue Name="Start" Value="00000003" Type="REG_DWORD"/>
+          <RegValue Name="ErrorControl" Value="00000001" Type="REG_DWORD"/>
+          <RegValue Name="Group" Value="File System" Type="REG_SZ"/>
+          <RegValue Name="ImagePath" Value="System32\drivers\Woa64F2fs.sys" Type="REG_EXPAND_SZ"/>
+          <RegValue Name="DisplayName" Value="Woa64 read-only f2fs" Type="REG_SZ"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64F2fs\Parameters">
+          <RegValue Name="MonitorTrace" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>

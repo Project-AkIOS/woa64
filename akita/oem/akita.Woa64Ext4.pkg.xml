@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64Ext4: read-only ext4 file system driver, loaded by Woa64AndroidVol (non-PnP, so files + service keys). -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Ext4">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="Woa64Ext4\Woa64Ext4.sys" DestinationDir="$(runtime.drivers)"/>
+      </Files>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64Ext4">
+          <RegValue Name="Type" Value="00000002" Type="REG_DWORD"/>
+          <RegValue Name="Start" Value="00000003" Type="REG_DWORD"/>
+          <RegValue Name="ErrorControl" Value="00000001" Type="REG_DWORD"/>
+          <RegValue Name="Group" Value="File System" Type="REG_SZ"/>
+          <RegValue Name="ImagePath" Value="System32\drivers\Woa64Ext4.sys" Type="REG_EXPAND_SZ"/>
+          <RegValue Name="DisplayName" Value="Woa64 read-only ext4" Type="REG_SZ"/>
+        </RegKey>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64Ext4\Parameters">
+          <RegValue Name="MonitorTrace" Value="00000001" Type="REG_DWORD"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>
