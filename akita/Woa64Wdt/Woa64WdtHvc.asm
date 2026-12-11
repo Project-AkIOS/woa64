@@ -7,6 +7,7 @@
         AREA    |.text|, CODE, READONLY
         EXPORT  Woa64WdtHvcHandoff
         EXPORT  Woa64WdtHvcRestartPoll
+        EXPORT  Woa64WdtHvcTrace
 
 ; Windows feeds the watchdogs now (x0 = armed watchdogs)
 Woa64WdtHvcHandoff PROC
@@ -19,6 +20,12 @@ Woa64WdtHvcHandoff PROC
 Woa64WdtHvcRestartPoll PROC
         mov     x0, #0
         hvc     #0x415B
+        ret
+        ENDP
+
+; a bring-up trace line in the monitor's log: x0 = 4-character tag, x1, x2 = values
+Woa64WdtHvcTrace PROC
+        hvc     #0x415A
         ret
         ENDP
 

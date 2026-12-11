@@ -53,6 +53,36 @@ KSTART_ROUTINE          Woa64WdtRestartThread;
 
 extern void Woa64WdtHvcHandoff (ULONG Armed);    // Woa64WdtHvc.asm: hvc #0x4159 with x0 = bitmap of armed watchdogs
 extern ULONG Woa64WdtHvcRestartPoll (VOID);      // hvc #0x415B: 1 when the monitor wants Windows to restart
+extern void Woa64WdtHvcTrace (ULONG Tag, ULONG64 A, ULONG64 B);  // hvc #0x415A: a trace line in the monitor's log
+
+static PDEVICE_OBJECT  gShutdownDevice;          // gets IRP_MJ_SHUTDOWN and the last-chance one (traces only)
+static LONG            gShutdownCalls;
+
+#define TAG4(a, b, c, d)  ((ULONG)(a) | ((ULONG)(b) << 8) | ((ULONG)(c) << 16) | ((ULONG)(d) << 24))
+
+DRIVER_DISPATCH Woa64WdtShutdown;
+
+// Windows is shutting down: the first call is the shutdown notification (user mode and the services are done),
+// the second the last-chance one (file systems flushed; next the HAL turns the phone off or resets it)
+_Use_decl_annotations_
+NTSTATUS
+Woa64WdtShutdown (
+  PDEVICE_OBJECT  DeviceObject,
+  PIRP            Irp
+  )
+{
+  LONG  N = InterlockedIncrement (&gShutdownCalls);
+
+  UNREFERENCED_PARAMETER (DeviceObject);
+  if (gHandoff) {
+    Woa64WdtHvcTrace (N == 1 ? TAG4 ('S', 'D', 'N', '1') : TAG4 ('S', 'D', 'N', '2'), (ULONG64)N, gRestarting);
+  }
+
+  Irp->IoStatus.Status = STATUS_SUCCESS;
+  Irp->IoStatus.Information = 0;
+  IoCompleteRequest (Irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
 
 static ULONG
 KickAll (
@@ -184,7 +214,7 @@ DriverEntry (
   ULONG             Index;
   ULONG             Mapped = 0;
 
-  UNREFERENCED_PARAMETER (DriverObject);       // no unload: the watchdogs need feeding for as long as Windows runs
+  // no unload: the watchdogs need feeding for as long as Windows runs
 
   for (Index = 0; Index < WDT_COUNT; Index++) {
     Pa.QuadPart  = (LONGLONG)gWdtBase[Index];
@@ -210,6 +240,14 @@ DriverEntry (
     } else {
       gRestarting = TRUE;                        // no thread: never ask (the monitor's forced reset stays)
     }
+  }
+
+  // the shutdown phases, traced (an unnamed device object only for the two notifications)
+  DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = Woa64WdtShutdown;
+  if (gHandoff && NT_SUCCESS (IoCreateDevice (DriverObject, 0, NULL, FILE_DEVICE_UNKNOWN, 0, FALSE, &gShutdownDevice))) {
+    (void)IoRegisterShutdownNotification (gShutdownDevice);
+    (void)IoRegisterLastChanceShutdownNotification (gShutdownDevice);
+    gShutdownDevice->Flags &= ~DO_DEVICE_INITIALIZING;
   }
 
   KeInitializeDpc (&gDpc, Woa64WdtKick, NULL);
