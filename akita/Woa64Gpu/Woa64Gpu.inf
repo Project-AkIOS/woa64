@@ -33,6 +33,13 @@ CopyFiles = Woa64Gpu_Files
 [Woa64Gpu_Files]
 Woa64Gpu.sys
 
+[Woa64Gpu_Inst.NT.HW]
+AddReg = Woa64Gpu_Security
+
+[Woa64Gpu_Security]
+; \\.\Woa64Gpu (jobs on the GPU): SYSTEM and administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
 [Woa64Gpu_Inst.NT.Services]
 AddService = Woa64Gpu, 0x00000002, Woa64Gpu_Service
 
@@ -55,6 +62,8 @@ AddReg         = Woa64Gpu_Parameters
 [Woa64Gpu_Parameters]
 HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
 HKR, "Parameters", "Steps", %REG_DWORD%, 0x0000000b
+HKR, "Parameters", "Keep", %REG_DWORD%, 0x00000001
+HKR, "Parameters", "SelfTest", %REG_DWORD%, 0x00000001
 
 [Woa64Gpu_Inst.NT.Wdf]
 KmdfService = Woa64Gpu, Woa64Gpu_WdfSect

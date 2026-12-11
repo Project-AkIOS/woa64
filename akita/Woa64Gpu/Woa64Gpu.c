@@ -30,7 +30,15 @@
  *  11  runs    the first compute job: a four-instruction shader (assembled with Mesa's Valhall assembler) on the
  *              shader cores storing a word, then a marker stored by the command stream after a wait, both checked
  * Steps 5 to 11 are hakios.akita_mali.c's steps 4 to 9 (load_firmware, the MCU's start, global_setup, group_start,
- * first_job, compute_job).
+ * first_job, compute_job). The group's address space (1) has tables of its own with only its ring, code, descriptors,
+ * target and data buffer; the queue's user pages and the suspend buffer are the MCU's (address space 0), as in AkIOS'
+ * kept mode.
+ *
+ * Parameters\Keep = 1: after step 11 the GPU stays on (the MCU running, group 0 started; the firmware turns the shader
+ * cores off when idle) and \\.\Woa64Gpu takes jobs (w64gpu.h: a caller's shader on a data buffer; SYSTEM and
+ * administrators only). It is stopped when the device leaves D0 (shutdown, removal). A job that does not finish in its
+ * time leaves the GPU taking no more. Parameters\SelfTest = 1: then the driver's own thread opens \\.\Woa64Gpu and
+ * runs the step-11 shader through it twelve times over three grids (traces GIO*).
  * From step 2 on the GPU is stopped and reset again at the end: nothing outlives the run (the MCU off, the GPU reset,
  * then its memory given back).
  *
@@ -55,8 +63,9 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
-#include <ntddk.h>
+#include <ntifs.h>
 #include <wdf.h>
+#include "w64gpu.h"
 
 /* the PMU (the power domains' status, read only): hakios.akita_mali.c PMU_G3D_STATUS, PMU_EMBEDDED_G3D_STATUS */
 #define PMU_PAGE_PHYS           0x15461000ULL
@@ -104,6 +113,9 @@
 #define AS_FAULTSTATUS          0x1c
 #define AS_STATUS               0x28
 #define AS_TRANSCFG             0x30            /* 64 bits */
+#define AS_LOCKADDR             0x10            /* 64 bits: a region's base | log2(its size) - 1 */
+#define AS_CMD_LOCK             2
+#define AS_CMD_UNLOCK           3
 
 #define GPU_ID_EXPECTED         0xb8a21020u     /* arch 11.8, product 2, r1p2: this phone's */
 #define L2_HASH_ENABLE          (1u << 24)
@@ -127,7 +139,8 @@ static const ULONG gL2Hash[3] = { 0x36db6d, 0x5b6db6, 0x0 };
  */
 extern void Woa64GpuHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
 static BOOLEAN gTrace;
-static LONG gTraceLeft = 64;
+static LONG gTraceLeft = 128;
+static BOOLEAN gKeep, gSelfTest;
 static ULONG gSteps = 1;
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
@@ -147,6 +160,10 @@ typedef struct _DEVICE_CONTEXT {
     volatile UCHAR *Pmu, *Gpu;
     BOOLEAN         Ran;
     KEVENT          RunDone;        /* set when GpuRun's thread has finished (or never started) */
+    BOOLEAN         Kept;           /* the GPU left on after the run (Parameters\Keep): jobs through \\.\Woa64Gpu */
+    BOOLEAN         Broken;         /* a job did not finish: no more are given */
+    ULONG           Jobs;
+    KGUARDED_MUTEX  Lock;           /* the kept GPU: jobs, and its stop */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -155,6 +172,8 @@ EVT_WDF_DRIVER_DEVICE_ADD GpuDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE GpuPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE GpuReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY GpuD0Entry;
+EVT_WDF_DEVICE_D0_EXIT GpuD0Exit;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL GpuIoctl;
 
 static ULONG Rd(PDEVICE_CONTEXT Ctx, ULONG Off)
 {
@@ -443,8 +462,10 @@ static UCHAR ProbeIn(PDEVICE_CONTEXT Ctx, ULONG64 Lowest, ULONG64 Highest)
 #define USER_IO_VA              (OURS_VA + 0x20000)     /* input page, then output page */
 #define SUSPEND_VA              (OURS_VA + 0x100000)
 #define SUSPEND_SIZE            0x10000u
-#define CODE_VA                 (OURS_VA + 0x30000)     /* shaders: executable, read only for the GPU */
+#define CODE_VA                 (OURS_VA + 0x30000)     /* shaders: executable, read only for the GPU (16 KiB) */
 #define DESC_VA                 (OURS_VA + 0x40000)     /* a compute job's descriptors and push constants */
+#define DATA_VA                 (OURS_VA + 0x80000)     /* a caller's data buffer (w64gpu.h) */
+#define SEQ_OFF                 0x40                    /* the target page's word the queue stores its numbers in */
 #define CMD_FLUSH_L2_LSC        0x23304         /* clean+invalidate L2 and LSC, invalidate the other caches (the
                                                  * command stream's own fetches among them) */
 #define IRQ_CLEAN_CACHES_DONE   (1u << 17)
@@ -562,10 +583,13 @@ static BOOLEAN FwFromVendor(VOID)
 #define NO_GPU_VA               (~0ULL)
 static struct { volatile UCHAR *Va; ULONG Size; ULONG64 GpuVa, Phys; } gMem[GMEM_MOST];
 static ULONG gMemCount, gTables, gSections;
-static ULONG64 *gLevel0;
+static ULONG64 *gLevel0, *gLevel1;          /* address space 0 (the MCU's), 1 (group 0's) */
 static volatile ULONG *gIface;                  /* the shared interface's global control block (0x04000000) */
 static volatile UCHAR *gDoorbell;
 static volatile UCHAR *gUserDoorbell;           /* doorbell 1 */
+static volatile ULONG *gRing, *gTarget, *gDesc;
+static volatile UCHAR *gCode, *gData;
+static ULONG gRingUsed, gSeq;                   /* the ring's bytes written ever; the last job's number */
 static volatile ULONG *gGlbIn, *gGlbOut;
 
 static volatile UCHAR *GpuMem(ULONG Size, ULONG64 GpuVa)
@@ -602,7 +626,7 @@ static VOID GpuMemFreeAll(VOID)
         gMemCount--;
         MmFreeContiguousMemorySpecifyCache((PVOID)gMem[gMemCount].Va, gMem[gMemCount].Size, MmNonCached);
     }
-    gLevel0 = NULL;
+    gLevel0 = gLevel1 = NULL;
     gIface = NULL;
     gTables = gSections = 0;
 }
@@ -643,9 +667,9 @@ static ULONG64 *NewTable(VOID)
 }
 
 /* one 4 KiB page of the GPU's address space at physical Phys (hakios.akita_mali.c map_page) */
-static BOOLEAN MapPage(ULONG64 Va, ULONG64 Phys, ULONG64 Attributes)
+static BOOLEAN MapPageIn(ULONG64 *Root, ULONG64 Va, ULONG64 Phys, ULONG64 Attributes)
 {
-    volatile ULONG64 *Table = gLevel0;
+    volatile ULONG64 *Table = Root;
     int Level;
 
     for (Level = 0; Level < 3; Level++) {
@@ -666,6 +690,11 @@ static BOOLEAN MapPage(ULONG64 Va, ULONG64 Phys, ULONG64 Attributes)
     }
     Table[(Va >> 12) & 511] = (Phys & PTE_ADDR) | Attributes | PTE_AF | PTE_VALID_TABLE;
     return TRUE;
+}
+
+static BOOLEAN MapPage(ULONG64 Va, ULONG64 Phys, ULONG64 Attributes)
+{
+    return MapPageIn(gLevel0, Va, Phys, Attributes);
 }
 
 /* the file's bytes into non-cached memory, a word at a time (no block copies on non-cached mappings) */
@@ -919,9 +948,11 @@ static ULONG Stage2a(PDEVICE_CONTEXT Ctx)
 }
 
 
+static BOOLEAN FlushGpu(PDEVICE_CONTEXT Ctx);
+
 /* a region of ours for the GPU: zeroed, mapped at GpuVa (read/write and never executed, or read only and executed;
  * the GPU's cached attribute) */
-static volatile UCHAR *MapRegionX(ULONG64 GpuVa, ULONG Size, BOOLEAN Execute)
+static volatile UCHAR *MapRegionX(ULONG64 *Root, ULONG64 GpuVa, ULONG Size, BOOLEAN Execute)
 {
     volatile UCHAR *Memory = GpuMem(Size, GpuVa);
     ULONG Off;
@@ -930,17 +961,39 @@ static volatile UCHAR *MapRegionX(ULONG64 GpuVa, ULONG Size, BOOLEAN Execute)
         return NULL;
     }
     for (Off = 0; Off < Size; Off += GPU_PAGE) {
-        if (!MapPage(GpuVa + Off, (ULONG64)MmGetPhysicalAddress((PVOID)(Memory + Off)).QuadPart,
-                     (Execute ? PTE_RO : PTE_RW | PTE_NX) | (ULONG64)ATTR_CACHED << 2)) {
+        if (!MapPageIn(Root, GpuVa + Off, (ULONG64)MmGetPhysicalAddress((PVOID)(Memory + Off)).QuadPart,
+                       (Execute ? PTE_RO : PTE_RW | PTE_NX) | (ULONG64)ATTR_CACHED << 2)) {
             return NULL;
         }
     }
     return Memory;
 }
 
-static volatile UCHAR *MapRegion(ULONG64 GpuVa, ULONG Size)
+static volatile UCHAR *MapRegion(ULONG64 *Root, ULONG64 GpuVa, ULONG Size)
 {
-    return MapRegionX(GpuVa, Size, FALSE);
+    return MapRegionX(Root, GpuVa, Size, FALSE);
+}
+
+/* an address space's registers at a table tree, and the MMU's cached walks of it dropped: UPDATE, then LOCK the whole
+ * 48-bit space, the caches flushed, UNLOCK (AkIOS' as_program, after kbase: UPDATE alone kept stale walks) */
+static BOOLEAN AsProgram(PDEVICE_CONTEXT Ctx, ULONG Base, ULONG64 *Root)
+{
+    BOOLEAN Ok;
+
+    (void)FlushGpu(Ctx);
+    Ok = WaitFor(Ctx, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US);
+    Wr64(Ctx, Base + AS_TRANSCFG, TRANSCFG_VALUE);
+    Wr64(Ctx, Base + AS_TRANSTAB, (ULONG64)MmGetPhysicalAddress(Root).QuadPart);
+    Wr64(Ctx, Base + AS_MEMATTR, MEMATTR_TABLE);
+    Wr(Ctx, Base + AS_COMMAND, AS_CMD_UPDATE);
+    Ok &= WaitFor(Ctx, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US);
+    Wr64(Ctx, Base + AS_LOCKADDR, 47);
+    Wr(Ctx, Base + AS_COMMAND, AS_CMD_LOCK);
+    Ok &= WaitFor(Ctx, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US);
+    (void)FlushGpu(Ctx);
+    Wr(Ctx, Base + AS_COMMAND, AS_CMD_UNLOCK);
+    Ok &= WaitFor(Ctx, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US);
+    return Ok;
 }
 
 /* the GPU's L2 and load/store caches cleaned and invalidated, waited for (what it wrote is in memory after) */
@@ -1027,35 +1080,36 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
         gCsgIn = gCsgOut = gCsIn = gCsOut = NULL;
         return Done;
     }
-    Ring = (volatile ULONG *)MapRegion(RING_VA, RING_SIZE);
-    Target = (volatile ULONG *)MapRegion(TARGET_VA, GPU_PAGE);
-    UserIo = MapRegion(USER_IO_VA, 2 * GPU_PAGE);
+    /* the group's own space (1): ring, target, code, descriptors, data; the MCU's (0): the queue's user pages and the
+     * group's suspend buffer, which the firmware reaches */
+    gLevel1 = NewTable();
+    T = gLevel1 != NULL;
+    Ring = T ? (volatile ULONG *)MapRegion(gLevel1, RING_VA, RING_SIZE) : NULL;
+    Target = T ? (volatile ULONG *)MapRegion(gLevel1, TARGET_VA, GPU_PAGE) : NULL;
+    Code = T ? MapRegionX(gLevel1, CODE_VA, W64GPU_SHADER_MOST, TRUE) : NULL;
+    Desc = T ? (volatile ULONG *)MapRegion(gLevel1, DESC_VA, GPU_PAGE) : NULL;
+    gData = T ? MapRegion(gLevel1, DATA_VA, W64GPU_DATA_MOST) : NULL;
+    UserIo = MapRegion(gLevel0, USER_IO_VA, 2 * GPU_PAGE);
     Pa.QuadPart = DOORBELL_PHYS + USER_DOORBELL * 0x10000;
     gUserDoorbell = (volatile UCHAR *)MmMapIoSpace(Pa, PAGE_SIZE, MmNonCached);
-    Code = MapRegionX(CODE_VA, GPU_PAGE, TRUE);
-    Desc = (volatile ULONG *)MapRegion(DESC_VA, GPU_PAGE);
-    T = Ring != NULL && Target != NULL && UserIo != NULL && MapRegion(SUSPEND_VA, SUSPEND_SIZE) != NULL &&
-        Code != NULL && Desc != NULL;
+    T = Ring != NULL && Target != NULL && UserIo != NULL && MapRegion(gLevel0, SUSPEND_VA, SUSPEND_SIZE) != NULL &&
+        Code != NULL && Desc != NULL && gData != NULL;
     TRACE("GRGN", PACK(T, gUserDoorbell != NULL), PACK(gMemCount, gTables));
     if (!T || gUserDoorbell == NULL) {
         return Done;
     }
+    gRing = Ring;
+    gTarget = Target;
+    gCode = Code;
+    gDesc = Desc;
     gUserIn = (volatile ULONG *)UserIo;
     gUserOut = (volatile ULONG *)(UserIo + GPU_PAGE);
-    FlushGpu(Ctx);                                  /* (the new tables: nothing of them cached in the GPU) */
 
-    /* address space 1: the same tables (the group's memory and the MCU's in one space, as AkIOS for now) */
-    if (!WaitFor(Ctx, AS1 + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US)) {
-        FwState(Ctx);
-        return Done;
-    }
-    Wr64(Ctx, AS1 + AS_TRANSCFG, TRANSCFG_VALUE);
-    Wr64(Ctx, AS1 + AS_TRANSTAB, (ULONG64)MmGetPhysicalAddress(gLevel0).QuadPart);
-    Wr64(Ctx, AS1 + AS_MEMATTR, MEMATTR_TABLE);
-    Wr(Ctx, AS1 + AS_COMMAND, AS_CMD_UPDATE);
-    T = WaitFor(Ctx, AS1 + AS_STATUS, AS_STATUS_ACTIVE, 0, WAIT_US);
-    TRACE("GAS1", T, Rd64(Ctx, AS1 + AS_TRANSTAB));
-    if (!T) {
+    /* address space 0 again (the pages just mapped into it), and 1 at the group's own tables */
+    T = AsProgram(Ctx, AS0, gLevel0);
+    T |= (ULONG)AsProgram(Ctx, AS1, gLevel1) << 1;
+    TRACE("GAS1", T, PACK(Rd64(Ctx, AS0 + AS_TRANSTAB), Rd64(Ctx, AS1 + AS_TRANSTAB)));
+    if (T != 3) {
         FwState(Ctx);
         return Done;
     }
@@ -1214,6 +1268,10 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
             }
             KeStallExecutionProcessor(1000);
         }
+        /* the next job starts on a line of its own: the stream had fetched the rest of this one (as NOPs: the ring's
+         * zeros), and instructions written into it later were lost -- r96's first job ran its WAIT and sequence store
+         * but not its compute work (AkIOS saw the same and pads every submission to whole lines) */
+        gRingUsed = (RingUsed + 63) & ~63u;
         TRACE("GCMP", PACK(gUserOut[CS_EXTRACT / 4], RingUsed), PACK(Target[4], Target[8]));
         Status = Target[4] == 0x600df00d && Target[8] == 0x9a55ed00;
         /* the group's status words, filled in on request (STATUS_UPDATE toggled, doorbell 0) */
@@ -1233,9 +1291,314 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
     return Done;
 }
 
+
+/*
+ * A job on the kept GPU (IOCTL_W64GPU_COMPUTE): the caller's shader into the code region, its push constants after the
+ * data buffer's address, its input into the buffer; the stream as step 11's (compute resource, scoreboards, registers,
+ * RUN_COMPUTE, WAIT), then the job's number stored into the target page; the group woken as step 11 found it must be.
+ * Ctx->Lock held.
+ */
+static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCHAR *Shader, const ULONG64 *Push,
+                       const UCHAR *In, UCHAR *Out, W64GPU_RESULT *Result)
+{
+    ULONG64 Spd, Tsd, Fau, Cmd[48];
+    ULONG N = 0, i, R, Seq, Slot;
+    volatile ULONG *D;
+    LARGE_INTEGER Freq, T0, T1;
+    volatile ULONG *SeqWord = gTarget + SEQ_OFF / 4;
+
+    RtlZeroMemory(Result, sizeof(*Result));
+    if (!Ctx->Kept || Ctx->Broken) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Seq = ++gSeq;
+    /* each job its own 256 bytes of the descriptor page (slots 1..15 in turn; step 11 had slot 0): the shader cores
+     * keep what they read of a program's descriptors and push constants, as panvk gives every job fresh ones */
+    Slot = 1 + (Seq - 1) % 15;
+    D = gDesc + Slot * 0x40;
+    Spd = DESC_VA + Slot * 0x100;
+    Tsd = Spd + 0x40;
+    Fau = Spd + 0x80;
+    for (i = 0; i < Job->ShaderBytes; i++) {
+        gCode[i] = Shader[i];
+    }
+    for (; i < W64GPU_SHADER_MOST && i < ((Job->ShaderBytes + 127) & ~127u); i++) {
+        gCode[i] = 0;
+    }
+    for (i = 0; i < 0x100 / 4; i++) {
+        D[i] = 0;
+    }
+    D[0] = 8 | 1 << 4;                              /* shader program: type shader, stage compute */
+    D[2] = (ULONG)CODE_VA;
+    D[3] = (ULONG)(CODE_VA >> 32);
+    D[0x40 / 4 + 1] = 31;                           /* local storage: no workgroup memory */
+    D[0x80 / 4] = (ULONG)DATA_VA;                   /* push constant 0: the data buffer */
+    D[0x80 / 4 + 1] = (ULONG)(DATA_VA >> 32);
+    for (i = 0; i < Job->PushQwords; i++) {
+        D[0x88 / 4 + 2 * i] = (ULONG)Push[i];
+        D[0x88 / 4 + 2 * i + 1] = (ULONG)(Push[i] >> 32);
+    }
+    gTarget[4] = 0x77777777;                        /* (step 11's shader word: a job storing there used old push
+                                                     * constants -- traced at the end) */
+    R = Job->InBytes > Job->OutBytes ? Job->InBytes : Job->OutBytes;
+    for (i = 0; i < Job->InBytes; i++) {
+        gData[i] = In[i];
+    }
+    for (; i < R; i++) {
+        gData[i] = 0;
+    }
+    *SeqWord = 0;
+
+    Cmd[N++] = 34ULL << 56 | 1;                                     /* REQ_RESOURCE compute */
+    Cmd[N++] = 28ULL << 56 | 0ULL << 32 | 3;                        /* SB_SEL_ENDPOINT 3 */
+    Cmd[N++] = 28ULL << 56 | 9ULL << 32 | 0x8;                      /* SB_MASK_WAIT 0x8 */
+    Cmd[N++] = 28ULL << 56 | 1ULL << 32 | 0;                        /* SB_SEL_OTHER 0 */
+    Cmd[N++] = 28ULL << 56 | 2ULL << 32 | 1;                        /* SB_SEL_DEFERRED 1 */
+    Cmd[N++] = 28ULL << 56 | 8ULL << 32 | 0xf0;                     /* SB_MASK_STREAM 0xf0 */
+    Cmd[N++] = 2ULL << 56 | 62ULL << 48 | 0;                        /* iteration trace ids */
+    Cmd[N++] = 2ULL << 56 | 63ULL << 48 | 0;
+    Cmd[N++] = 1ULL << 56 | 16ULL << 48 | Spd;                      /* r16:r17 the shader program */
+    Cmd[N++] = 1ULL << 56 | 24ULL << 48 | Tsd;                      /* r24:r25 the local storage */
+    Cmd[N++] = 1ULL << 56 | 8ULL << 48 | Fau;                       /* r8:r9 the push constants ... */
+    Cmd[N++] = 2ULL << 56 | 9ULL << 48 | (ULONG)(Fau >> 32) | (1u + Job->PushQwords) << 24;   /* ... how many */
+    Cmd[N++] = 1ULL << 56 | 0ULL << 48 | 0;                         /* r0:r1 no resource table */
+    Cmd[N++] = 2ULL << 56 | 32ULL << 48 | 0;                        /* global attribute offset */
+    Cmd[N++] = 2ULL << 56 | 33ULL << 48 | 0;                        /* workgroup size 1x1x1 */
+    for (R = 34; R <= 36; R++) {
+        Cmd[N++] = 2ULL << 56 | (ULONG64)R << 48 | 0;               /* job offset */
+    }
+    for (R = 0; R < 3; R++) {
+        Cmd[N++] = 2ULL << 56 | (ULONG64)(37 + R) << 48 | Job->Groups[R];   /* job size: workgroups */
+    }
+    Cmd[N++] = 4ULL << 56 | 1;                                      /* RUN_COMPUTE */
+    Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
+    /* the shader cores' stores cleaned out of the LSC and L2 before the number is stored (panvk's way: MOVE32 a
+     * flush id register 0; FLUSH_CACHE2 L2 clean, LSC clean, signalling scoreboard 4, one of the stream's; WAIT on
+     * it; Mesa's v11 genxml layout) -- without it the number came first and the shader's word up to 100 us later */
+    Cmd[N++] = 2ULL << 56 | 90ULL << 48 | 0;                        /* MOVE32 r90 <- 0 (flush id) */
+    Cmd[N++] = 36ULL << 56 | 4ULL << 48 | 90ULL << 40 | 0ULL << 16 | 0ULL << 8 | 1ULL << 4 | 1;   /* FLUSH_CACHE2 */
+    Cmd[N++] = 3ULL << 56 | 0x10ULL << 16;                          /* WAIT on scoreboard 4 */
+    Cmd[N++] = 1ULL << 56 | 0ULL << 48 | (TARGET_VA + SEQ_OFF);     /* the job's number stored */
+    Cmd[N++] = 2ULL << 56 | 4ULL << 48 | Seq;
+    Cmd[N++] = 21ULL << 56 | 4ULL << 48 | 0ULL << 40 | 0x1ULL << 16 | 0;
+    while ((gRingUsed + N * 8) & 63) {
+        Cmd[N++] = 0;                                               /* NOPs to the end of a 64-byte line */
+    }
+    for (i = 0; i < N; i++) {
+        *(volatile ULONG64 *)((volatile UCHAR *)gRing + ((gRingUsed + i * 8) & (RING_SIZE - 1))) = Cmd[i];
+    }
+    gRingUsed += N * 8;
+    __dsb(_ARM64_BARRIER_SY);
+    gUserIn[CS_INSERT / 4] = gRingUsed;
+    gUserIn[CS_INSERT / 4 + 1] = 0;
+    (void)FlushGpu(Ctx);
+    gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_IDLE) | (gCsgOut[CSG_ACK / 4] & CSG_REQ_IDLE);
+    gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_EP_CFG) |
+                          ((gCsgOut[CSG_ACK / 4] ^ CSG_REQ_EP_CFG) & CSG_REQ_EP_CFG);
+    gCsgIn[CSG_IRQ_ACK / 4] = gCsgOut[CSG_IRQ_REQ / 4];
+    gCsgIn[CSG_DB_REQ / 4] = gCsgOut[CSG_DB_ACK / 4] ^ 1u;
+    Wr(Ctx, JOB_IRQ_CLEAR, 0xffffffff);
+    gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
+    T0 = KeQueryPerformanceCounter(&Freq);
+    RingDoorbell(gDoorbell);
+    RingDoorbell(gUserDoorbell);
+    for (;;) {
+        (void)FlushGpu(Ctx);
+        T1 = KeQueryPerformanceCounter(NULL);
+        if (*SeqWord == Seq) {
+            break;
+        }
+        if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= Job->TimeoutMs) {
+            break;
+        }
+        KeStallExecutionProcessor(50);
+    }
+    Result->Sequence = Seq;
+    Result->Microseconds = (ULONG)((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000 / (ULONG64)Freq.QuadPart);
+    Result->Extract = gUserOut[CS_EXTRACT / 4];
+    Ctx->Jobs++;
+    if (*SeqWord != Seq) {
+        Result->Status = STATUS_IO_TIMEOUT;
+        Ctx->Broken = TRUE;
+        TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
+        FwState(Ctx);
+        return STATUS_SUCCESS;                      /* (the result says it) */
+    }
+    {
+        /* (diagnostic, self-test only) the data's first word as the sequence number was seen, and up to 3 ms later,
+         * flushed: does the shader's store come after the queue's? (r98: it did, by up to 100 us, until the stream
+         * flushed the caches itself.) Traced when it changed, or when it is still the input */
+        ULONG First = *(volatile ULONG *)gData, Late = First, Us = 0;
+
+        for (; gSelfTest && Us < 3000 && Job->InBytes >= 4 && Late == *(const ULONG *)In; Us += 100) {
+            KeStallExecutionProcessor(100);
+            (void)FlushGpu(Ctx);
+            Late = *(volatile ULONG *)gData;
+        }
+        if (gSelfTest && (Late != First || (Job->InBytes >= 4 && Late == *(const ULONG *)In))) {
+            gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_STATUS_UPDATE) |
+                                  ((gCsgOut[CSG_ACK / 4] ^ CSG_REQ_STATUS_UPDATE) & CSG_REQ_STATUS_UPDATE);
+            gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
+            RingDoorbell(gDoorbell);
+            (void)Acked(&gCsgIn[CSG_REQ / 4], &gCsgOut[CSG_ACK / 4], CSG_REQ_STATUS_UPDATE, 20);
+            TRACE("GJLT", PACK(Seq, Us), PACK(First, Late));
+            TRACE("GJLS", PACK(gCsgIn[CSG_REQ / 4], gCsgOut[CSG_ACK / 4]),
+                  PACK(gCsgOut[CSG_EP_CURRENT / 4], (ULONG)Rd64(Ctx, SHADER_READY)));
+        }
+    }
+    for (i = 0; i < Job->OutBytes; i++) {
+        Out[i] = gData[i];
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLength, ULONG Code)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfIoQueueGetDevice(Queue));
+    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR Info = 0;
+    PVOID InBuf = NULL, OutBuf = NULL;
+
+    if (Code == IOCTL_W64GPU_INFO) {
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_INFO), &OutBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            W64GPU_INFO *I = (W64GPU_INFO *)OutBuf;
+
+            KeAcquireGuardedMutex(&Ctx->Lock);
+            RtlZeroMemory(I, sizeof(*I));
+            I->Version = W64GPU_VERSION;
+            I->Ready = Ctx->Kept && !Ctx->Broken;
+            I->Jobs = Ctx->Jobs;
+            if (Ctx->Kept) {
+                I->GpuId = Rd(Ctx, GPU_ID);
+                I->CsfId = Rd(Ctx, CSF_ID);
+                I->GlbVersion = gIface[GLB_VERSION_W];
+                I->ShaderPresent = Rd64(Ctx, SHADER_PRESENT);
+            }
+            KeReleaseGuardedMutex(&Ctx->Lock);
+            Info = sizeof(*I);
+        }
+    } else if (Code == IOCTL_W64GPU_COMPUTE) {
+        const W64GPU_COMPUTE *J;
+
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_COMPUTE), &InBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            J = (const W64GPU_COMPUTE *)InBuf;
+            if (J->Version != W64GPU_VERSION || J->ShaderBytes == 0 || J->ShaderBytes > W64GPU_SHADER_MOST ||
+                J->PushQwords > W64GPU_PUSH_MOST || J->InBytes > W64GPU_DATA_MOST || J->OutBytes > W64GPU_DATA_MOST ||
+                J->Groups[0] == 0 || J->Groups[1] == 0 || J->Groups[2] == 0 || J->Groups[0] > W64GPU_GROUPS_MOST ||
+                J->Groups[1] > W64GPU_GROUPS_MOST || J->Groups[2] > W64GPU_GROUPS_MOST || J->TimeoutMs == 0 ||
+                J->TimeoutMs > 5000 ||
+                InLength < sizeof(*J) + J->ShaderBytes + J->PushQwords * 8ULL + J->InBytes ||
+                OutLength < sizeof(W64GPU_RESULT) + (ULONG64)J->OutBytes) {
+                Status = STATUS_INVALID_PARAMETER;
+            } else {
+                /* (METHOD_BUFFERED: one system buffer for both: the input copied out before the output is written) */
+                W64GPU_COMPUTE Copy = *J;
+                UCHAR *Shader = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, Copy.ShaderBytes +
+                                                               Copy.PushQwords * 8 + Copy.InBytes + 8, POOL_TAG);
+
+                Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_RESULT) + Copy.OutBytes, &OutBuf, NULL);
+                if (Shader == NULL) {
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                }
+                if (NT_SUCCESS(Status)) {
+                    ULONG64 *Push = (ULONG64 *)(Shader + ((Copy.ShaderBytes + 7) & ~7u));
+
+                    RtlCopyMemory(Shader, J + 1, Copy.ShaderBytes);
+                    RtlCopyMemory(Push, (const UCHAR *)(J + 1) + Copy.ShaderBytes, Copy.PushQwords * 8 + Copy.InBytes);
+                    KeAcquireGuardedMutex(&Ctx->Lock);
+                    Status = GpuJob(Ctx, &Copy, Shader, Push, (UCHAR *)(Push + Copy.PushQwords),
+                                    (UCHAR *)OutBuf + sizeof(W64GPU_RESULT), (W64GPU_RESULT *)OutBuf);
+                    KeReleaseGuardedMutex(&Ctx->Lock);
+                    if (NT_SUCCESS(Status)) {
+                        Info = sizeof(W64GPU_RESULT) + Copy.OutBytes;
+                    }
+                }
+                if (Shader != NULL) {
+                    ExFreePoolWithTag(Shader, POOL_TAG);
+                }
+            }
+        }
+    }
+    WdfRequestCompleteWithInformation(Request, Status, Info);
+}
+
+/* the driver's own test of \\.\Woa64Gpu (Parameters\SelfTest): INFO, then the step-11 shader as a job three times
+ * (one workgroup, then 4x2x1, then one again), each traced: GIO0 info, GIO1..3 status | sequence, microseconds |
+ * the data buffer's first word */
+static VOID GpuSelfTest(VOID)
+{
+    static const UCHAR Shader[32] = {
+        0x80, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x91, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x91, 0x00,
+        0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x42, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
+    };
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Oa;
+    IO_STATUS_BLOCK Io;
+    HANDLE File;
+    NTSTATUS Status;
+    W64GPU_INFO Info;
+    UCHAR In[sizeof(W64GPU_COMPUTE) + sizeof(Shader) + 8];
+    UCHAR Out[sizeof(W64GPU_RESULT) + 16];
+    W64GPU_COMPUTE *J = (W64GPU_COMPUTE *)In;
+    W64GPU_RESULT *Res = (W64GPU_RESULT *)Out;
+    ULONG Run, Good = 0, Bad = 0, Slowest = 0;
+    static const ULONG Groups[3][3] = { { 1, 1, 1 }, { 4, 2, 1 }, { 16, 1, 1 } };
+
+    RtlInitUnicodeString(&Name, L"\\??\\Woa64Gpu");
+    InitializeObjectAttributes(&Oa, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile(&File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, 0, 0, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        TRACE("GIOX", (ULONG)Status, 0);
+        return;
+    }
+    RtlZeroMemory(&Info, sizeof(Info));
+    Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_W64GPU_INFO, NULL, 0, &Info, sizeof(Info));
+    TRACE("GIO0", PACK(Status, Info.Ready), PACK(Info.GpuId, Info.GlbVersion));
+    for (Run = 0; Run < 12; Run++) {
+        RtlZeroMemory(In, sizeof(In));
+        RtlZeroMemory(Out, sizeof(Out));
+        J->Version = W64GPU_VERSION;
+        J->ShaderBytes = sizeof(Shader);
+        J->PushQwords = 0;
+        J->InBytes = 8;
+        J->OutBytes = 16;
+        J->Groups[0] = Groups[Run % 3][0];
+        J->Groups[1] = Groups[Run % 3][1];
+        J->Groups[2] = Groups[Run % 3][2];
+        J->TimeoutMs = 1000;
+        RtlCopyMemory(J + 1, Shader, sizeof(Shader));
+        *(ULONG64 *)((UCHAR *)(J + 1) + sizeof(Shader)) = 0x5555555555555555ULL;   /* the buffer's input */
+        Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, In, sizeof(In), Out,
+                                       sizeof(Out));
+        if (NT_SUCCESS(Status) && Res->Status == 0 && *(ULONG *)(Out + sizeof(W64GPU_RESULT)) == 0x600df00d) {
+            Good++;
+        } else {
+            Bad++;
+        }
+        if (Res->Microseconds > Slowest) {
+            Slowest = Res->Microseconds;
+        }
+        if (Run < 3) {
+            TRACE(Run == 0 ? "GIO1" : Run == 1 ? "GIO2" : "GIO3", PACK(Status | Res->Status, Res->Sequence),
+                  PACK(Res->Microseconds, *(ULONG *)(Out + sizeof(W64GPU_RESULT))));
+        }
+        if (!NT_SUCCESS(Status) || Res->Status != 0) {
+            break;
+        }
+    }
+    TRACE("GIOS", PACK(Good, Bad), Slowest);       /* the jobs that stored their word / did not; the slowest (us) */
+    ZwClose(File);
+}
+
 /* after Stop (the MCU off, the GPU reset: nothing of the GPU reads our memory any more) */
 static VOID Stage2aFree(VOID)
 {
+    gRing = gTarget = gDesc = NULL;
+    gCode = gData = NULL;
+    gRingUsed = gSeq = 0;
     gCsgIn = gCsgOut = gCsIn = gCsOut = gUserIn = gUserOut = NULL;
     gGlbIn = gGlbOut = NULL;
     if (gUserDoorbell != NULL) {
@@ -1360,11 +1723,42 @@ static VOID GpuRun(PDEVICE_CONTEXT Ctx)
     }
 
 Out:
+    if (Step == 11 && gKeep && Ctx->Gpu != NULL) {
+        /* kept on: jobs through \\.\Woa64Gpu from now on (the firmware's power-off timer idles the shader cores) */
+        if (gFw != NULL) {
+            RtlSecureZeroMemory(gFw, gFwSize);
+            ExFreePoolWithTag(gFw, POOL_TAG);
+            gFw = NULL;
+        }
+        KeAcquireGuardedMutex(&Ctx->Lock);
+        Ctx->Kept = TRUE;
+        KeReleaseGuardedMutex(&Ctx->Lock);
+        TRACE("GEND", Step, PACK(1, gMemCount));
+        if (gSelfTest) {
+            GpuSelfTest();
+        }
+        return;
+    }
     if (Step >= 2 && Ctx->Gpu != NULL) {
         Stop(Ctx);
     }
     Stage2aFree();                      /* after Stop: nothing of the GPU reads that memory now */
     TRACE("GEND", Step, gDiag[5]);
+}
+
+/* the kept GPU stopped and its memory given back (leaving D0: shutdown, removal) */
+static VOID GpuUnkeep(PDEVICE_CONTEXT Ctx)
+{
+    KeAcquireGuardedMutex(&Ctx->Lock);
+    if (Ctx->Kept) {
+        Ctx->Kept = FALSE;
+        if (Ctx->Gpu != NULL) {
+            Stop(Ctx);
+        }
+        Stage2aFree();
+        TRACE("GUNK", Ctx->Jobs, Ctx->Broken);
+    }
+    KeReleaseGuardedMutex(&Ctx->Lock);
 }
 
 NTSTATUS GpuPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
@@ -1386,6 +1780,7 @@ NTSTATUS GpuReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 
     UNREFERENCED_PARAMETER(Translated);
     (void)KeWaitForSingleObject(&Ctx->RunDone, Executive, KernelMode, FALSE, NULL);   /* the run is over */
+    GpuUnkeep(Ctx);
     if (Ctx->Gpu != NULL) {
         MmUnmapIoSpace((PVOID)Ctx->Gpu, GPU_SIZE);
         Ctx->Gpu = NULL;
@@ -1426,24 +1821,54 @@ NTSTATUS GpuD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     return STATUS_SUCCESS;
 }
 
+/* leaving D0 (shutdown, removal): the run waited for, a kept GPU stopped */
+NTSTATUS GpuD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+
+    UNREFERENCED_PARAMETER(Target);
+    (void)KeWaitForSingleObject(&Ctx->RunDone, Executive, KernelMode, FALSE, NULL);
+    GpuUnkeep(Ctx);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS GpuDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_OBJECT_ATTRIBUTES Attributes;
+    WDF_IO_QUEUE_CONFIG Queue;
     WDFDEVICE Device;
     NTSTATUS Status;
+    DECLARE_CONST_UNICODE_STRING(Link, L"\\DosDevices\\Woa64Gpu");
 
     UNREFERENCED_PARAMETER(Driver);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
     Pnp.EvtDevicePrepareHardware = GpuPrepareHardware;
     Pnp.EvtDeviceReleaseHardware = GpuReleaseHardware;
     Pnp.EvtDeviceD0Entry = GpuD0Entry;
+    Pnp.EvtDeviceD0Exit = GpuD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
+    /* (who may open it: the INF's [Woa64Gpu_Inst.NT.HW] Security, SYSTEM and administrators) */
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, DEVICE_CONTEXT);
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (NT_SUCCESS(Status)) {
         KeInitializeEvent(&GetContext(Device)->RunDone, NotificationEvent, TRUE);
+        KeInitializeGuardedMutex(&GetContext(Device)->Lock);
+        Status = WdfDeviceCreateSymbolicLink(Device, &Link);
+        if (!NT_SUCCESS(Status)) {
+            TRACE("GADD", Status, 2);
+        }
+    }
+    if (NT_SUCCESS(Status)) {
+        /* (a parallel queue: the driver's own self-test sends from inside the run's thread) */
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchParallel);
+        Queue.EvtIoDeviceControl = GpuIoctl;
+        Queue.PowerManaged = WdfFalse;
+        Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+        if (!NT_SUCCESS(Status)) {
+            TRACE("GADD", Status, 3);
+        }
     }
     TRACE("GADD", Status, 0);
     return Status;
@@ -1458,6 +1883,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS Status;
     DECLARE_CONST_UNICODE_STRING(TraceName, L"MonitorTrace");
     DECLARE_CONST_UNICODE_STRING(StepsName, L"Steps");
+    DECLARE_CONST_UNICODE_STRING(KeepName, L"Keep");
+    DECLARE_CONST_UNICODE_STRING(SelfTestName, L"SelfTest");
 
     WDF_DRIVER_CONFIG_INIT(&Config, GpuDeviceAdd);
     Status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, &Driver);
@@ -1470,6 +1897,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
         if (NT_SUCCESS(WdfRegistryQueryULong(Key, &StepsName, &Value))) {
             gSteps = Value > 11 ? 11 : Value;
+        }
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &KeepName, &Value))) {
+            gKeep = Value == 1;
+        }
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &SelfTestName, &Value))) {
+            gSelfTest = Value == 1;
         }
         WdfRegistryClose(Key);
     }
