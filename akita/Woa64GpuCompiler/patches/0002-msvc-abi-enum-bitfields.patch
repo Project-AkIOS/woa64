@@ -1,0 +1,138 @@
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -367,7 +367,7 @@
+     * Arrangement of invocations used to calculate derivatives in
+     * compute/task/mesh shaders.  From KHR_compute_shader_derivatives.
+     */
+-   enum gl_derivative_group derivative_group:2;
++   unsigned derivative_group:2; /* enum gl_derivative_group; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ 
+    /* Assume that data races do not happen. If this isn't set, data races
+     * read/write undefined values, but do not cause undefined behaviour. This
+@@ -387,7 +387,7 @@
+ 
+    /* Type of hash carried in source_blake3.
+     */
+-   enum shader_info_hash_type hash_type:2;
++   unsigned hash_type:2; /* enum shader_info_hash_type; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ 
+    union {
+       struct {
+@@ -542,7 +542,7 @@
+          bool untyped_color_outputs:1;
+ 
+          /** gl_FragDepth layout for ARB_conservative_depth. */
+-         enum gl_frag_depth_layout depth_layout:3;
++         unsigned depth_layout:3; /* enum gl_frag_depth_layout; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ 
+          /* Bitmask of gl_advanced_blend_mode values that may be used with this
+           * shader.
+@@ -553,8 +553,9 @@
+           * Defined by AMD_shader_early_and_late_fragment_tests.
+           */
+          bool early_and_late_fragment_tests:1;
+-         enum gl_frag_stencil_layout stencil_front_layout:3;
+-         enum gl_frag_stencil_layout stencil_back_layout:3;
++         /* enum gl_frag_stencil_layout; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
++         unsigned stencil_front_layout:3;
++         unsigned stencil_back_layout:3;
+       } fs;
+ 
+       struct {
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -236,14 +236,14 @@
+ 
+ struct pan_varying_slot {
+    /* GLSL/SPIR-V location of the varying slot */
+-   gl_varying_slot location : 7;
++   unsigned location : 7; /* gl_varying_slot; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ 
+    /* Format of the varying slot in memory
+     * (really nir_alu_type, but the compiler screams at you if you don't lie) */
+    unsigned alu_type : 8;
+    unsigned ncomps : 3;
+ 
+-   enum pan_varying_section section : 2;
++   unsigned section : 2; /* enum pan_varying_section; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ 
+    /* Offset of the varying slot in the specified section of the varying
+     * buffer.  For special VS outputs (see PAN_ATTRIB_VARYING_BITS), this is
+--- a/src/panfrost/compiler/bifrost/valhall/valhall.h
++++ b/src/panfrost/compiler/bifrost/valhall/valhall.h
+@@ -62,14 +62,14 @@
+    bool halfswizzle  : 1;
+    bool widen        : 1;
+    bool combine      : 1;
+-   enum va_size size : 2;
++   unsigned size : 2; /* enum va_size; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+ } __attribute__((packed));
+ 
+ struct va_opcode_info {
+    uint64_t exact;
+    struct va_src_info srcs[4];
+    uint8_t type_size         : 8;
+-   enum va_unit unit         : 3;
++   unsigned unit             : 3; /* enum va_unit; w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
+    unsigned nr_srcs          : 3;
+    unsigned nr_staging_srcs  : 2;
+    unsigned nr_staging_dests : 2;
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -296,30 +296,32 @@
+    /* modifiers, should only be set if applicable for a given instruction.
+     * For *IDP.v4i8, abs plays the role of sign. For bitwise ops where
+     * applicable, neg plays the role of not */
+-   bool abs : 1;
+-   bool neg : 1;
++   /* w64gpucc: all uint32_t bit-fields, so the MSVC ABI also packs them (and the padding) into the second 32-bit
++    * word and keeps enum fields unsigned: bi_index_to_key() hashes the 8 bytes. */
++   uint32_t abs : 1;
++   uint32_t neg : 1;
+ 
+    /* The last use of a value, should be purged from the register cache.
+     * Set by liveness analysis. */
+-   bool discard : 1;
++   uint32_t discard : 1;
+ 
+    /* For a source, the swizzle. For a destination, acts a bit like a
+     * write mask. Identity for the full 32-bit, H00 for only caring about
+     * the lower half, other values unused. */
+-   enum bi_swizzle swizzle : 5;
++   uint32_t swizzle : 5; /* enum bi_swizzle */
+    uint32_t offset         : 3;
+-   enum bi_index_type type : 3;
++   uint32_t type : 3; /* enum bi_index_type */
+ 
+    /* Last use of an SSA value; similar to discard, but applies to the
+     * SSA analysis and does not have any HW restrictions (discard gets
+     * sent to the hardware eventually. */
+-   bool kill_ssa : 1;
++   uint32_t kill_ssa : 1;
+ 
+    /* Register class */
+-   bool memory : 1;
++   uint32_t memory : 1;
+ 
+    /* Must be zeroed so we can hash the whole 64-bits at a time */
+-   unsigned padding : (32 - 16);
++   uint32_t padding : (32 - 16);
+ } bi_index;
+ 
+ static inline bi_index
+--- a/generated/src/panfrost/compiler/bifrost/bi_opcodes.h
++++ b/generated/src/panfrost/compiler/bifrost/bi_opcodes.h
+@@ -752,9 +752,10 @@
+ struct bi_op_props {
+         const char *name;
+ 
+-        enum bifrost_message_type message : 4;
+-        enum bi_size size : 3;
+-        enum bi_sr_count sr_count : 3;
++        /* w64gpucc: unsigned, not enum, bit-field: the MSVC ABI makes enum bit-fields signed */
++        unsigned message : 4; /* enum bifrost_message_type */
++        unsigned size : 3; /* enum bi_size */
++        unsigned sr_count : 3; /* enum bi_sr_count */
+         bool sr_read : 1;
+         bool sr_write : 1;
+         bool last : 1;
