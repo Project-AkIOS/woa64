@@ -106,6 +106,11 @@ static void Test(void)
         0x80, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x91, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x91, 0x00,
         0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x42, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
     };
+    /* the same shader as Woa64GpuCompiler (Mesa's compiler) makes it from NIR: the store takes its address straight
+     * from push constant 0. Odd runs use it. */
+    static const UCHAR Compiled[16] = {
+        0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x80, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
+    };
     UCHAR In[sizeof(W64GPU_COMPUTE) + sizeof(Shader) + 8];
     UCHAR Out[sizeof(W64GPU_RESULT) + 16];
     W64GPU_COMPUTE *J = (W64GPU_COMPUTE *)In;
@@ -116,6 +121,7 @@ static void Test(void)
     HANDLE Gpu = NULL;
     ULONG64 V[4];
     ULONG Try, Run, Good = 0, i;
+    const UCHAR *Code;
 
     memset(&Info, 0, sizeof(Info));
     /* the driver's run takes its time after boot (the firmware is read from Android's vendor partition) */
@@ -148,20 +154,22 @@ static void Test(void)
         memset(In, 0, sizeof(In));
         memset(Out, 0, sizeof(Out));
         J->Version = W64GPU_VERSION;
-        J->ShaderBytes = sizeof(Shader);
+        Code = (Run & 1) ? Compiled : Shader;
+        J->ShaderBytes = (Run & 1) ? sizeof(Compiled) : sizeof(Shader);
         J->InBytes = 8;
         J->OutBytes = 16;
         J->Groups[0] = 1u << (Run % 4);
         J->Groups[1] = 1;
         J->Groups[2] = 1;
         J->TimeoutMs = 1000;
-        for (i = 0; i < sizeof(Shader); i++) {
-            In[sizeof(*J) + i] = Shader[i];
+        for (i = 0; i < J->ShaderBytes; i++) {
+            In[sizeof(*J) + i] = Code[i];
         }
         for (i = 0; i < 8; i++) {
-            In[sizeof(*J) + sizeof(Shader) + i] = 0x55;
+            In[sizeof(*J) + J->ShaderBytes + i] = 0x55;
         }
-        Status = NtDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, In, sizeof(In), Out, sizeof(Out));
+        Status = NtDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, In,
+                                       sizeof(*J) + J->ShaderBytes + 8, Out, sizeof(Out));
         V[0] = (ULONG)Status;
         V[1] = (ULONG)R->Status;
         V[2] = R->Microseconds;
