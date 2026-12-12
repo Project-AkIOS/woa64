@@ -32,6 +32,8 @@ typedef struct _W64GPU_INFO {
     ULONG64 ShaderPresent;
     ULONG Ready;                /* 1: jobs can be given */
     ULONG Jobs;                 /* given so far */
+    ULONG Restarts;             /* the GPU brought up again after a job that did not finish */
+    ULONG Reserved;
 } W64GPU_INFO;
 
 typedef struct _W64GPU_COMPUTE {
@@ -42,7 +44,7 @@ typedef struct _W64GPU_COMPUTE {
 } W64GPU_COMPUTE;
 
 typedef struct _W64GPU_RESULT {
-    LONG Status;                /* NTSTATUS of the job: 0, or STATUS_IO_TIMEOUT (then the GPU takes no more jobs) */
+    LONG Status;                /* NTSTATUS of the job: 0, or STATUS_IO_TIMEOUT (the GPU was then restarted; INFO's Ready says if it is back) */
     ULONG Sequence;             /* the job's number */
     ULONG Microseconds;         /* from the doorbell to the sequence number seen */
     ULONG Extract;              /* how far the queue had read */

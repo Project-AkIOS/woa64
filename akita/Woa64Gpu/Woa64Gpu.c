@@ -141,6 +141,8 @@ extern void Woa64GpuHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
 static BOOLEAN gTrace;
 static LONG gTraceLeft = 128;
 static BOOLEAN gKeep, gSelfTest;
+static BOOLEAN gAgain;              /* GpuRun is a restart's (the lock held, no self-test) */
+static BOOLEAN gTestHang;           /* (self-test) the next job's stream waits for ever */
 static ULONG gSteps = 1;
 #define TAG4(s) ((ULONG)(s)[0] | ((ULONG)(s)[1] << 8) | ((ULONG)(s)[2] << 16) | ((ULONG)(s)[3] << 24))
 #define TRACE(t, a, b) do { if (gTrace && InterlockedDecrement(&gTraceLeft) >= 0) \
@@ -161,9 +163,15 @@ typedef struct _DEVICE_CONTEXT {
     BOOLEAN         Ran;
     KEVENT          RunDone;        /* set when GpuRun's thread has finished (or never started) */
     BOOLEAN         Kept;           /* the GPU left on after the run (Parameters\Keep): jobs through \\.\Woa64Gpu */
-    BOOLEAN         Broken;         /* a job did not finish: no more are given */
-    ULONG           Jobs;
-    KGUARDED_MUTEX  Lock;           /* the kept GPU: jobs, and its stop */
+    BOOLEAN         Broken;         /* a job did not finish and the restart after it failed: no more are given */
+    ULONG           Jobs, Restarts;
+    WDFINTERRUPT    Irq;            /* the JOB interrupt, if the ACPI device has it */
+    BOOLEAN         IrqOn;          /* ... connected: a job's wait sleeps on JobEvent, not polling */
+    KEVENT          JobEvent;
+    volatile LONG   Irqs;
+    ULONG           Woken, Polled;  /* a job's waits ended by the interrupt / by their millisecond */
+    KMUTEX          Lock;           /* the kept GPU: jobs, and its stop (a mutex that leaves special kernel APCs on:
+                                     * a restart reads the firmware file under it) */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
@@ -365,6 +373,8 @@ static UCHAR ProbeIn(PDEVICE_CONTEXT Ctx, ULONG64 Lowest, ULONG64 Highest)
 #define ATTR_SHARED             6
 
 #define JOB_IRQ_CLEAR           0x1004
+#define JOB_IRQ_MASK            0x1008
+#define JOB_IRQ_STATUS          0x100c
 #define MCU_ENABLED             1
 #define DOORBELL_PHYS           (GPU_PHYS + 0x80000)    /* doorbell 0: the kernel's */
 /* global control (at 0x04000000), input and output blocks */
@@ -416,6 +426,7 @@ static UCHAR ProbeIn(PDEVICE_CONTEXT Ctx, ULONG64 Lowest, ULONG64 Highest)
 #define CSG_STATE_START         1
 #define CSG_REQ_EP_CFG          (1u << 4)
 #define CSG_REQ_STATUS_UPDATE   (1u << 5)
+#define CSG_REQ_SYNC_UPDATE     (1u << 28)      /* (an event of the firmware's: a stream's SYNC_ADD/SET ran) */
 #define CSG_REQ_IDLE            (1u << 29)
 #define CSG_IRQ_ACK             0x0c            /* (input) */
 #define CSG_IRQ_REQ             0x0c            /* (output) */
@@ -1298,6 +1309,8 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
  * RUN_COMPUTE, WAIT), then the job's number stored into the target page; the group woken as step 11 found it must be.
  * Ctx->Lock held.
  */
+static VOID GpuRestart(PDEVICE_CONTEXT Ctx);
+
 static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCHAR *Shader, const ULONG64 *Push,
                        const UCHAR *In, UCHAR *Out, W64GPU_RESULT *Result)
 {
@@ -1347,9 +1360,18 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     for (; i < R; i++) {
         gData[i] = 0;
     }
-    *SeqWord = 0;
+    SeqWord[0] = SeqWord[1] = SeqWord[2] = SeqWord[3] = 0;     /* the sync object: a 64-bit number, an error word */
 
     Cmd[N++] = 34ULL << 56 | 1;                                     /* REQ_RESOURCE compute */
+    if (gTestHang) {
+        /* (self-test) a stream that never ends: SYNC_WAIT32 until the word at the target's 0x60 is greater than 0
+         * (Mesa's v11 genxml layout), and nothing ever writes it */
+        gTarget[0x60 / 4] = 0;
+        gTarget[0x60 / 4 + 1] = 0;
+        Cmd[N++] = 1ULL << 56 | 0ULL << 48 | (TARGET_VA + 0x60);
+        Cmd[N++] = 2ULL << 56 | 4ULL << 48 | 0;
+        Cmd[N++] = 39ULL << 56 | 0ULL << 40 | 4ULL << 32 | 1ULL << 28;
+    }
     Cmd[N++] = 28ULL << 56 | 0ULL << 32 | 3;                        /* SB_SEL_ENDPOINT 3 */
     Cmd[N++] = 28ULL << 56 | 9ULL << 32 | 0x8;                      /* SB_MASK_WAIT 0x8 */
     Cmd[N++] = 28ULL << 56 | 1ULL << 32 | 0;                        /* SB_SEL_OTHER 0 */
@@ -1378,9 +1400,11 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     Cmd[N++] = 2ULL << 56 | 90ULL << 48 | 0;                        /* MOVE32 r90 <- 0 (flush id) */
     Cmd[N++] = 36ULL << 56 | 4ULL << 48 | 90ULL << 40 | 0ULL << 16 | 0ULL << 8 | 1ULL << 4 | 1;   /* FLUSH_CACHE2 */
     Cmd[N++] = 3ULL << 56 | 0x10ULL << 16;                          /* WAIT on scoreboard 4 */
-    Cmd[N++] = 1ULL << 56 | 0ULL << 48 | (TARGET_VA + SEQ_OFF);     /* the job's number stored */
-    Cmd[N++] = 2ULL << 56 | 4ULL << 48 | Seq;
-    Cmd[N++] = 21ULL << 56 | 4ULL << 48 | 0ULL << 40 | 0x1ULL << 16 | 0;
+    /* the job's number: SYNC_ADD64 [r92] += r94, scope CSG, on the zeroed sync object at the target's 0x40 (Mesa's
+     * v11 genxml layout, as AkIOS ends a submission) -- the firmware's SYNC_UPDATE event, the JOB interrupt */
+    Cmd[N++] = 1ULL << 56 | 92ULL << 48 | (TARGET_VA + SEQ_OFF);
+    Cmd[N++] = 1ULL << 56 | 94ULL << 48 | Seq;
+    Cmd[N++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 2ULL << 1;
     while ((gRingUsed + N * 8) & 63) {
         Cmd[N++] = 0;                                               /* NOPs to the end of a 64-byte line */
     }
@@ -1392,12 +1416,15 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     gUserIn[CS_INSERT / 4] = gRingUsed;
     gUserIn[CS_INSERT / 4 + 1] = 0;
     (void)FlushGpu(Ctx);
-    gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_IDLE) | (gCsgOut[CSG_ACK / 4] & CSG_REQ_IDLE);
+    /* (the last job's events acked: idle and sync update in CSG_REQ set to the ACK's, so the next raise the interrupt) */
+    gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~(CSG_REQ_IDLE | CSG_REQ_SYNC_UPDATE)) |
+                          (gCsgOut[CSG_ACK / 4] & (CSG_REQ_IDLE | CSG_REQ_SYNC_UPDATE));
     gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_EP_CFG) |
                           ((gCsgOut[CSG_ACK / 4] ^ CSG_REQ_EP_CFG) & CSG_REQ_EP_CFG);
     gCsgIn[CSG_IRQ_ACK / 4] = gCsgOut[CSG_IRQ_REQ / 4];
     gCsgIn[CSG_DB_REQ / 4] = gCsgOut[CSG_DB_ACK / 4] ^ 1u;
     Wr(Ctx, JOB_IRQ_CLEAR, 0xffffffff);
+    KeClearEvent(&Ctx->JobEvent);
     gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
     T0 = KeQueryPerformanceCounter(&Freq);
     RingDoorbell(gDoorbell);
@@ -1411,17 +1438,33 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
         if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= Job->TimeoutMs) {
             break;
         }
-        KeStallExecutionProcessor(50);
+        if (Ctx->IrqOn && (ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000 / (ULONG64)Freq.QuadPart >= 500) {
+            /* a job not done in its first half millisecond (r103: short ones took 0.6-2.7 ms woken by the interrupt,
+             * 0.4 ms polled): asleep until the JOB interrupt (any event of the group's: looked at again), a
+             * millisecond at most */
+            LARGE_INTEGER Wait;
+
+            Wait.QuadPart = -10000;
+            if (KeWaitForSingleObject(&Ctx->JobEvent, Executive, KernelMode, FALSE, &Wait) == STATUS_SUCCESS) {
+                Ctx->Woken++;
+            } else {
+                Ctx->Polled++;
+            }
+        } else {
+            KeStallExecutionProcessor(50);
+        }
     }
     Result->Sequence = Seq;
     Result->Microseconds = (ULONG)((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000 / (ULONG64)Freq.QuadPart);
     Result->Extract = gUserOut[CS_EXTRACT / 4];
     Ctx->Jobs++;
     if (*SeqWord != Seq) {
+        /* the job did not finish in its time: whatever holds the stream (a shader that loops, a wait never
+         * answered) is not looked for -- the GPU is stopped and brought up again from its reset, as at boot */
         Result->Status = STATUS_IO_TIMEOUT;
-        Ctx->Broken = TRUE;
         TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
         FwState(Ctx);
+        GpuRestart(Ctx);
         return STATUS_SUCCESS;                      /* (the result says it) */
     }
     {
@@ -1464,18 +1507,19 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
         if (NT_SUCCESS(Status)) {
             W64GPU_INFO *I = (W64GPU_INFO *)OutBuf;
 
-            KeAcquireGuardedMutex(&Ctx->Lock);
+            (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
             RtlZeroMemory(I, sizeof(*I));
             I->Version = W64GPU_VERSION;
             I->Ready = Ctx->Kept && !Ctx->Broken;
             I->Jobs = Ctx->Jobs;
+            I->Restarts = Ctx->Restarts;
             if (Ctx->Kept) {
                 I->GpuId = Rd(Ctx, GPU_ID);
                 I->CsfId = Rd(Ctx, CSF_ID);
                 I->GlbVersion = gIface[GLB_VERSION_W];
                 I->ShaderPresent = Rd64(Ctx, SHADER_PRESENT);
             }
-            KeReleaseGuardedMutex(&Ctx->Lock);
+            (void)KeReleaseMutex(&Ctx->Lock, FALSE);
             Info = sizeof(*I);
         }
     } else if (Code == IOCTL_W64GPU_COMPUTE) {
@@ -1507,10 +1551,10 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
 
                     RtlCopyMemory(Shader, J + 1, Copy.ShaderBytes);
                     RtlCopyMemory(Push, (const UCHAR *)(J + 1) + Copy.ShaderBytes, Copy.PushQwords * 8 + Copy.InBytes);
-                    KeAcquireGuardedMutex(&Ctx->Lock);
+                    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
                     Status = GpuJob(Ctx, &Copy, Shader, Push, (UCHAR *)(Push + Copy.PushQwords),
                                     (UCHAR *)OutBuf + sizeof(W64GPU_RESULT), (W64GPU_RESULT *)OutBuf);
-                    KeReleaseGuardedMutex(&Ctx->Lock);
+                    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
                     if (NT_SUCCESS(Status)) {
                         Info = sizeof(W64GPU_RESULT) + Copy.OutBytes;
                     }
@@ -1527,7 +1571,7 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
 /* the driver's own test of \\.\Woa64Gpu (Parameters\SelfTest): INFO, then the step-11 shader as a job three times
  * (one workgroup, then 4x2x1, then one again), each traced: GIO0 info, GIO1..3 status | sequence, microseconds |
  * the data buffer's first word */
-static VOID GpuSelfTest(VOID)
+static VOID GpuSelfTest(PDEVICE_CONTEXT Ctx)
 {
     static const UCHAR Shader[32] = {
         0x80, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x91, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x91, 0x00,
@@ -1543,7 +1587,7 @@ static VOID GpuSelfTest(VOID)
     UCHAR Out[sizeof(W64GPU_RESULT) + 16];
     W64GPU_COMPUTE *J = (W64GPU_COMPUTE *)In;
     W64GPU_RESULT *Res = (W64GPU_RESULT *)Out;
-    ULONG Run, Good = 0, Bad = 0, Slowest = 0;
+    ULONG Run, Good = 0, Bad = 0, Slowest = 0, After = 0;
     static const ULONG Groups[3][3] = { { 1, 1, 1 }, { 4, 2, 1 }, { 16, 1, 1 } };
 
     RtlInitUnicodeString(&Name, L"\\??\\Woa64Gpu");
@@ -1557,7 +1601,7 @@ static VOID GpuSelfTest(VOID)
     RtlZeroMemory(&Info, sizeof(Info));
     Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_W64GPU_INFO, NULL, 0, &Info, sizeof(Info));
     TRACE("GIO0", PACK(Status, Info.Ready), PACK(Info.GpuId, Info.GlbVersion));
-    for (Run = 0; Run < 12; Run++) {
+    for (Run = 0; Run < 16; Run++) {
         RtlZeroMemory(In, sizeof(In));
         RtlZeroMemory(Out, sizeof(Out));
         J->Version = W64GPU_VERSION;
@@ -1568,13 +1612,24 @@ static VOID GpuSelfTest(VOID)
         J->Groups[0] = Groups[Run % 3][0];
         J->Groups[1] = Groups[Run % 3][1];
         J->Groups[2] = Groups[Run % 3][2];
-        J->TimeoutMs = 1000;
+        J->TimeoutMs = Run == 12 ? 200 : 1000;
+        gTestHang = Run == 12;                      /* the thirteenth hangs: the GPU restarted, three more after */
         RtlCopyMemory(J + 1, Shader, sizeof(Shader));
         *(ULONG64 *)((UCHAR *)(J + 1) + sizeof(Shader)) = 0x5555555555555555ULL;   /* the buffer's input */
         Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, In, sizeof(In), Out,
                                        sizeof(Out));
+        gTestHang = FALSE;
+        if (Run == 12) {
+            TRACE("GIOS", PACK(Good, Bad), Slowest);    /* the jobs that stored their word / did not; the slowest (us) */
+            TRACE("GIOH", PACK(Status, Res->Status), PACK(Res->Microseconds, Res->Extract));
+            if (!NT_SUCCESS(Status)) {
+                break;
+            }
+            continue;
+        }
         if (NT_SUCCESS(Status) && Res->Status == 0 && *(ULONG *)(Out + sizeof(W64GPU_RESULT)) == 0x600df00d) {
             Good++;
+            After += Run > 12;
         } else {
             Bad++;
         }
@@ -1589,7 +1644,10 @@ static VOID GpuSelfTest(VOID)
             break;
         }
     }
-    TRACE("GIOS", PACK(Good, Bad), Slowest);       /* the jobs that stored their word / did not; the slowest (us) */
+    RtlZeroMemory(&Info, sizeof(Info));
+    Status = ZwDeviceIoControlFile(File, NULL, NULL, NULL, &Io, IOCTL_W64GPU_INFO, NULL, 0, &Info, sizeof(Info));
+    TRACE("GIOR", PACK(After, Info.Restarts), PACK(Info.Ready, Info.Jobs));   /* good jobs after the restart */
+    TRACE("GIOQ", PACK(Ctx->IrqOn, Ctx->Irqs), PACK(Ctx->Woken, Ctx->Polled));
     ZwClose(File);
 }
 
@@ -1619,6 +1677,63 @@ static VOID Stage2aFree(VOID)
 
 #define GIVE_UP() do { gDiag[5] = __LINE__; goto Out; } while (0)
 
+/*
+ * The JOB interrupt (GIC 379, level; the ACPI device's only interrupt): masked at the GPU except while it is kept
+ * (the run's steps poll and clear the raw status themselves). The handler quiets it and wakes a job's wait; the
+ * group's events are acked by the next submission.
+ */
+static VOID GpuIrqMask(PDEVICE_CONTEXT Ctx, BOOLEAN On)
+{
+    if (Ctx->Gpu != NULL) {
+        if (On && Ctx->IrqOn) {
+            Wr(Ctx, JOB_IRQ_CLEAR, 0xffffffff);
+            Wr(Ctx, JOB_IRQ_MASK, 0xffffffff);
+        } else {
+            Wr(Ctx, JOB_IRQ_MASK, 0);
+        }
+    }
+}
+
+BOOLEAN GpuIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfInterruptGetDevice(Interrupt));
+    ULONG Status;
+
+    UNREFERENCED_PARAMETER(MessageId);
+    if (Ctx->Gpu == NULL) {
+        return FALSE;
+    }
+    Status = Rd(Ctx, JOB_IRQ_STATUS);               /* (raw & mask: 0 while the mask is) */
+    if (Status == 0) {
+        return FALSE;
+    }
+    Wr(Ctx, JOB_IRQ_CLEAR, Status);
+    InterlockedIncrement(&Ctx->Irqs);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+
+VOID GpuDpc(WDFINTERRUPT Interrupt, WDFOBJECT Object)
+{
+    UNREFERENCED_PARAMETER(Object);
+    KeSetEvent(&GetContext(WdfInterruptGetDevice(Interrupt))->JobEvent, IO_NO_INCREMENT, FALSE);
+}
+
+NTSTATUS GpuIrqEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    GetContext(Device)->IrqOn = TRUE;               /* (called only when the device was given the interrupt) */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GpuIrqDisable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    GpuIrqMask(GetContext(Device), FALSE);
+    GetContext(Device)->IrqOn = FALSE;
+    return STATUS_SUCCESS;
+}
+
 static VOID GpuRun(PDEVICE_CONTEXT Ctx)
 {
     volatile ULONG *Pmu = (volatile ULONG *)Ctx->Pmu;
@@ -1638,7 +1753,9 @@ static VOID GpuRun(PDEVICE_CONTEXT Ctx)
     }
     TRACE("GMAP", GPU_PHYS, GPU_SIZE);
     Pa.QuadPart = GPU_PHYS;
-    Ctx->Gpu = (volatile UCHAR *)MmMapIoSpace(Pa, GPU_SIZE, MmNonCached);
+    if (Ctx->Gpu == NULL) {                 /* (a restart: mapped already) */
+        Ctx->Gpu = (volatile UCHAR *)MmMapIoSpace(Pa, GPU_SIZE, MmNonCached);
+    }
     if (Ctx->Gpu == NULL) {
         GIVE_UP();
     }
@@ -1730,12 +1847,18 @@ Out:
             ExFreePoolWithTag(gFw, POOL_TAG);
             gFw = NULL;
         }
-        KeAcquireGuardedMutex(&Ctx->Lock);
+        if (gAgain) {
+            Ctx->Kept = TRUE;
+            GpuIrqMask(Ctx, TRUE);
+            return;
+        }
+        (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
         Ctx->Kept = TRUE;
-        KeReleaseGuardedMutex(&Ctx->Lock);
-        TRACE("GEND", Step, PACK(1, gMemCount));
+        GpuIrqMask(Ctx, TRUE);
+        (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+        TRACE("GEND", Step, PACK(1 | (ULONG)Ctx->IrqOn << 4, gMemCount));
         if (gSelfTest) {
-            GpuSelfTest();
+            GpuSelfTest(Ctx);
         }
         return;
     }
@@ -1746,19 +1869,39 @@ Out:
     TRACE("GEND", Step, gDiag[5]);
 }
 
+/* a kept GPU whose job hung: stopped, its memory given back, and the whole run again (Ctx->Lock held) */
+static VOID GpuRestart(PDEVICE_CONTEXT Ctx)
+{
+    BOOLEAN Trace = gTrace;
+
+    Ctx->Kept = FALSE;
+    GpuIrqMask(Ctx, FALSE);
+    Stop(Ctx);
+    Stage2aFree();
+    gTrace = FALSE;                     /* (the run's traces were the boot's) */
+    gAgain = TRUE;
+    GpuRun(Ctx);
+    gAgain = FALSE;
+    gTrace = Trace;
+    Ctx->Restarts++;
+    Ctx->Broken = !Ctx->Kept;
+    TRACE("GRSR", PACK(Ctx->Restarts, Ctx->Kept), gDiag[1]);
+}
+
 /* the kept GPU stopped and its memory given back (leaving D0: shutdown, removal) */
 static VOID GpuUnkeep(PDEVICE_CONTEXT Ctx)
 {
-    KeAcquireGuardedMutex(&Ctx->Lock);
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     if (Ctx->Kept) {
         Ctx->Kept = FALSE;
+        GpuIrqMask(Ctx, FALSE);
         if (Ctx->Gpu != NULL) {
             Stop(Ctx);
         }
         Stage2aFree();
         TRACE("GUNK", Ctx->Jobs, Ctx->Broken);
     }
-    KeReleaseGuardedMutex(&Ctx->Lock);
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
 }
 
 NTSTATUS GpuPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
@@ -1837,6 +1980,7 @@ NTSTATUS GpuDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_IO_QUEUE_CONFIG Queue;
+    WDF_INTERRUPT_CONFIG Irq;
     WDFDEVICE Device;
     NTSTATUS Status;
     DECLARE_CONST_UNICODE_STRING(Link, L"\\DosDevices\\Woa64Gpu");
@@ -1854,7 +1998,18 @@ NTSTATUS GpuDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (NT_SUCCESS(Status)) {
         KeInitializeEvent(&GetContext(Device)->RunDone, NotificationEvent, TRUE);
-        KeInitializeGuardedMutex(&GetContext(Device)->Lock);
+        KeInitializeMutex(&GetContext(Device)->Lock, 0);
+        KeInitializeEvent(&GetContext(Device)->JobEvent, SynchronizationEvent, FALSE);
+        /* (with no interrupt in the device's resources -- an older firmware's ACPI -- it is never connected: jobs poll) */
+        WDF_INTERRUPT_CONFIG_INIT(&Irq, GpuIsr, GpuDpc);
+        Irq.EvtInterruptEnable = GpuIrqEnable;
+        Irq.EvtInterruptDisable = GpuIrqDisable;
+        Status = WdfInterruptCreate(Device, &Irq, WDF_NO_OBJECT_ATTRIBUTES, &GetContext(Device)->Irq);
+        if (!NT_SUCCESS(Status)) {
+            TRACE("GADD", Status, 4);
+        }
+    }
+    if (NT_SUCCESS(Status)) {
         Status = WdfDeviceCreateSymbolicLink(Device, &Link);
         if (!NT_SUCCESS(Status)) {
             TRACE("GADD", Status, 2);
