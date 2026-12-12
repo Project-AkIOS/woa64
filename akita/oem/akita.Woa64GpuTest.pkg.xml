@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woa64GpuTest (test images): a user-mode client of \\.\Woa64Gpu. A service of its own process, started at boot
+     (delayed), which runs a few compute jobs on the kept GPU, writes C:\Data\Users\Public\Documents\Woa64Gpu.log
+     and stops. ErrorControl 0: its failure is ignored. -->
+<Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64GpuTest">
+  <Components>
+    <OSComponent>
+      <Files>
+        <File Source="Woa64GpuTest\Woa64GpuTest.exe" DestinationDir="$(runtime.system32)"/>
+      </Files>
+      <RegKeys>
+        <RegKey KeyName="$(hklm.currentcontrolset)\Services\Woa64GpuTest">
+          <RegValue Name="Type" Value="00000010" Type="REG_DWORD"/>
+          <RegValue Name="Start" Value="00000002" Type="REG_DWORD"/>
+          <RegValue Name="DelayedAutostart" Value="00000001" Type="REG_DWORD"/>
+          <RegValue Name="ErrorControl" Value="00000000" Type="REG_DWORD"/>
+          <RegValue Name="ImagePath" Value="%SystemRoot%\System32\Woa64GpuTest.exe" Type="REG_EXPAND_SZ"/>
+          <RegValue Name="ObjectName" Value="LocalSystem" Type="REG_SZ"/>
+          <RegValue Name="DisplayName" Value="GPU test (Woa64GpuTest)" Type="REG_SZ"/>
+        </RegKey>
+      </RegKeys>
+    </OSComponent>
+  </Components>
+</Package>

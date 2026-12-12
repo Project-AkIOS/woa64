@@ -164,7 +164,7 @@ typedef struct _DEVICE_CONTEXT {
     KEVENT          RunDone;        /* set when GpuRun's thread has finished (or never started) */
     BOOLEAN         Kept;           /* the GPU left on after the run (Parameters\Keep): jobs through \\.\Woa64Gpu */
     BOOLEAN         Broken;         /* a job did not finish and the restart after it failed: no more are given */
-    ULONG           Jobs, Restarts;
+    ULONG           Jobs, Restarts, UserJobs;
     WDFINTERRUPT    Irq;            /* the JOB interrupt, if the ACPI device has it */
     BOOLEAN         IrqOn;          /* ... connected: a job's wait sleeps on JobEvent, not polling */
     KEVENT          JobEvent;
@@ -1554,6 +1554,15 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
                     (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
                     Status = GpuJob(Ctx, &Copy, Shader, Push, (UCHAR *)(Push + Copy.PushQwords),
                                     (UCHAR *)OutBuf + sizeof(W64GPU_RESULT), (W64GPU_RESULT *)OutBuf);
+                    if (WdfRequestGetRequestorMode(Request) == UserMode) {
+                        /* a user-mode client's job: counted, the first two traced (process, status, time, word 0) */
+                        const W64GPU_RESULT *R = (const W64GPU_RESULT *)OutBuf;
+
+                        if (Ctx->UserJobs++ < 2) {
+                            TRACE("GIOU", PACK((ULONG)(ULONG_PTR)PsGetCurrentProcessId(), Status | R->Status),
+                                  PACK(R->Microseconds, Copy.OutBytes >= 4 ? *(const ULONG *)(R + 1) : 0));
+                        }
+                    }
                     (void)KeReleaseMutex(&Ctx->Lock, FALSE);
                     if (NT_SUCCESS(Status)) {
                         Info = sizeof(W64GPU_RESULT) + Copy.OutBytes;
@@ -1899,7 +1908,7 @@ static VOID GpuUnkeep(PDEVICE_CONTEXT Ctx)
             Stop(Ctx);
         }
         Stage2aFree();
-        TRACE("GUNK", Ctx->Jobs, Ctx->Broken);
+        TRACE("GUNK", PACK(Ctx->UserJobs, Ctx->Jobs), Ctx->Broken);
     }
     (void)KeReleaseMutex(&Ctx->Lock, FALSE);
 }
